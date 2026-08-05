@@ -87,6 +87,64 @@ class ActiveVisCameraMotion:
         tilt = -math.atan(dy * math.tan(ay / 2.0))
         return pan, tilt
 
+    def _apply_camera_rotation(self):
+        """Apply the current base and transient pan/tilt components."""
+        pan = float(
+            self._base_pan + self._drift_pan + self._ms_pan + self._sac_pan
+        )
+        tilt = float(
+            self._base_tilt + self._drift_tilt + self._ms_tilt + self._sac_tilt
+        )
+        q_pan = Quaternion((0.0, 1.0, 0.0), pan)
+        q_tilt = Quaternion((1.0, 0.0, 0.0), tilt)
+        self.cam.rotation_mode = "QUATERNION"
+        self.cam.rotation_quaternion = self._base_rotation @ q_pan @ q_tilt
+        return pan, tilt
+
+    def set_initial_fixation_to_pixel(
+        self,
+        target_x,
+        target_y,
+        width,
+        height,
+    ):
+        """Instantaneously centre a pixel from the reference camera view.
+
+        ``target_x`` and ``target_y`` are measured in the automatically rendered
+        reference view whose optical axis is defined by ``camera_target``. The camera position
+        is unchanged. Instead, the corresponding angular offset becomes the
+        new base orientation before the first simulated fixation begins.
+        """
+        if self._sac_active or self._ms_active:
+            raise RuntimeError(
+                "Initial fixation must be set before a saccade or "
+                "microsaccade is active."
+            )
+
+        pan_off, tilt_off = self.pixel_to_angle(
+            target_x,
+            target_y,
+            width,
+            height,
+        )
+
+        # Same sign convention as queue_attention_saccade_to_pixel().
+        applied_pan = -float(pan_off)
+        applied_tilt = float(tilt_off)
+
+        self._base_pan += applied_pan
+        self._base_tilt += applied_tilt
+        self._apply_camera_rotation()
+
+        return {
+            "target_x_px": float(target_x),
+            "target_y_px": float(target_y),
+            "applied_pan_rad": applied_pan,
+            "applied_tilt_rad": applied_tilt,
+            "applied_pan_deg": math.degrees(applied_pan),
+            "applied_tilt_deg": math.degrees(applied_tilt),
+        }
+
     def queue_attention_saccade_to_pixel(
         self,
         peak_x,
@@ -181,16 +239,7 @@ class ActiveVisCameraMotion:
                 self._sac_target_pan = 0.0
                 self._sac_target_tilt = 0.0
 
-        pan = float(
-            self._base_pan + self._drift_pan + self._ms_pan + self._sac_pan
-        )
-        tilt = float(
-            self._base_tilt + self._drift_tilt + self._ms_tilt + self._sac_tilt
-        )
-        q_pan = Quaternion((0.0, 1.0, 0.0), pan)
-        q_tilt = Quaternion((1.0, 0.0, 0.0), tilt)
-        self.cam.rotation_mode = "QUATERNION"
-        self.cam.rotation_quaternion = self._base_rotation @ q_pan @ q_tilt
+        pan, tilt = self._apply_camera_rotation()
 
         return {
             "pan_rad": pan,

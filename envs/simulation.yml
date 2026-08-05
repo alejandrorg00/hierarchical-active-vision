@@ -1,0 +1,20 @@
+name: hav-simulation
+channels:
+  - conda-forge
+  - pytorch
+dependencies:
+  - python=3.11
+  - numpy
+  - scipy
+  - scikit-image
+  - opencv
+  - matplotlib
+  - imageio
+  - pillow
+  - pandas
+  - pytorch
+  - torchvision
+  - pip
+  - pip:
+      - sinabs
+      - bpy

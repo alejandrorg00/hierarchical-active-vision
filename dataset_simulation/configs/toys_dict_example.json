@@ -1,0 +1,122 @@
+{
+  "airplane": [
+    "airplane_000/airplane_000.blend",
+    "airplane_001/airplane_001.blend",
+    "airplane_002/airplane_002.blend",
+    "airplane_003/airplane_003.blend",
+    "airplane_004/airplane_004.blend",
+    "airplane_005/airplane_005.blend",
+    "airplane_006/airplane_006.blend",
+    "airplane_007/airplane_007.blend",
+    "airplane_008/airplane_008.blend",
+    "airplane_009/airplane_009.blend"
+  ],
+  "boat": [
+    "boat_000/boat_000.blend",
+    "boat_002/boat_002.blend",
+    "boat_003/boat_003.blend",
+    "boat_004/boat_004.blend",
+    "boat_005/boat_005.blend",
+    "boat_006/boat_006.blend",
+    "boat_007/boat_007.blend",
+    "boat_008/boat_008.blend",
+    "boat_009/boat_009.blend",
+    "boat_010/boat_010.blend"
+  ],
+  "bus": [
+    "bus_000/bus_000.blend",
+    "bus_001/bus_001.blend",
+    "bus_002/bus_002.blend",
+    "bus_003/bus_003.blend",
+    "bus_004/bus_004.blend",
+    "bus_005/bus_005.blend",
+    "bus_006/bus_006.blend",
+    "bus_007/bus_007.blend",
+    "bus_008/bus_008.blend",
+    "bus_009/bus_009.blend"
+  ],
+  "cat": [
+    "cat_000/cat_000.blend",
+    "cat_001/cat_001.blend",
+    "cat_002/cat_002.blend",
+    "cat_003/cat_003.blend",
+    "cat_004/cat_004.blend",
+    "cat_005/cat_005.blend",
+    "cat_006/cat_006.blend",
+    "cat_008/cat_008.blend",
+    "cat_009/cat_009.blend",
+    "cat_010/cat_010.blend"
+  ],
+  "closet": [
+    "closet_000/closet_000.blend",
+    "closet_001/closet_001.blend",
+    "closet_002/closet_002.blend",
+    "closet_003/closet_003.blend",
+    "closet_004/closet_004.blend",
+    "closet_005/closet_005.blend",
+    "closet_006/closet_006.blend",
+    "closet_007/closet_007.blend",
+    "closet_008/closet_008.blend",
+    "closet_009/closet_009.blend"
+  ],
+  "cup": [
+    "cup_000/cup_000.blend",
+    "cup_001/cup_001.blend",
+    "cup_003/cup_003.blend",
+    "cup_004/cup_004.blend",
+    "cup_005/cup_005.blend",
+    "cup_006/cup_006.blend",
+    "cup_007/cup_007.blend",
+    "cup_008/cup_008.blend",
+    "cup_009/cup_009.blend",
+    "cup_010/cup_010.blend"
+  ],
+  "dolphin": [
+    "dolphin_000/dolphin_000.blend",
+    "dolphin_001/dolphin_001.blend",
+    "dolphin_002/dolphin_002.blend",
+    "dolphin_003/dolphin_003.blend",
+    "dolphin_004/dolphin_004.blend",
+    "dolphin_005/dolphin_005.blend",
+    "dolphin_007/dolphin_007.blend",
+    "dolphin_008/dolphin_008.blend",
+    "dolphin_009/dolphin_009.blend",
+    "dolphin_010/dolphin_010.blend"
+  ],
+  "fan": [
+    "fan_000/fan_000.blend",
+    "fan_001/fan_001.blend",
+    "fan_002/fan_002.blend",
+    "fan_004/fan_004.blend",
+    "fan_005/fan_005.blend",
+    "fan_006/fan_006.blend",
+    "fan_007/fan_007.blend",
+    "fan_008/fan_008.blend",
+    "fan_009/fan_009.blend",
+    "fan_010/fan_010.blend"
+  ],
+  "fries": [
+    "fries_000/fries_000.blend",
+    "fries_001/fries_001.blend",
+    "fries_002/fries_002.blend",
+    "fries_003/fries_003.blend",
+    "fries_004/fries_004.blend",
+    "fries_005/fries_005.blend",
+    "fries_006/fries_006.blend",
+    "fries_007/fries_007.blend",
+    "fries_008/fries_008.blend",
+    "fries_009/fries_009.blend"
+  ],
+  "guitar": [
+    "guitar_000/guitar_000.blend",
+    "guitar_001/guitar_001.blend",
+    "guitar_002/guitar_002.blend",
+    "guitar_003/guitar_003.blend",
+    "guitar_004/guitar_004.blend",
+    "guitar_005/guitar_005.blend",
+    "guitar_006/guitar_006.blend",
+    "guitar_007/guitar_007.blend",
+    "guitar_009/guitar_009.blend",
+    "guitar_010/guitar_010.blend"
+  ]
+}

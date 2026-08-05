@@ -1,0 +1,15 @@
+numpy
+opencv-python
+matplotlib
+imageio
+Pillow
+scipy
+scikit-image
+torch
+torchvision
+sinabs
+pandas
+omegaconf
+hydra-core
+lightning
+wandb

@@ -638,7 +638,7 @@ def eventbuffer_to_image(ev_buf, H, W, scale=255):
 
 
 # -----------------------------------------------------------------------------
-# Tutorial-facing camera helpers
+# Public camera and rendering helpers
 # -----------------------------------------------------------------------------
 def create_camera(
     location=(0.0, 0.0, 1.5),
@@ -648,7 +648,7 @@ def create_camera(
     sensor_height_mm=None,
     name="Sensor",
 ):
-    """Create and orient a Blender camera for the tutorial API."""
+    """Create and orient a Blender camera for the public rendering API."""
     from mathutils import Vector
 
     cam_data = bpy.data.cameras.new(name)
@@ -688,7 +688,7 @@ def configure_simple_render(
     background_color=(0.5, 0.5, 0.5, 1.0),
     background_strength=1.0,
 ):
-    """Configure the subset of ActiveVisSim Cycles settings exposed in the tutorial."""
+    """Configure the subset of ActiveVisSim Cycles settings exposed by this repository."""
     scene.render.engine = "CYCLES"
     if hasattr(scene.cycles, "device"):
         scene.cycles.device = "GPU" if use_gpu else "CPU"

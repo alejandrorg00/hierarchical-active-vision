@@ -20,7 +20,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
-import sinabs.layers as sl
+try:
+    import sinabs.layers as sl
+except ModuleNotFoundError:  # Allows model-only inspection without simulation deps.
+    sl = None
 from skimage.transform import rescale
 
 
@@ -152,6 +155,10 @@ def net_def(filters, tau_mem, in_ch, out_ch, size_krn, device, stride):
     Conv(in_ch=num_pyr) + LIF.
     IMPORTANT: in_ch must match pyramid channels built in run_attention (== num_pyr).
     """
+    if sl is None:
+        raise ModuleNotFoundError(
+            "sinabs is required to initialise the bottom-up spiking attention network"
+        )
     net = nn.Sequential(
         nn.Conv2d(in_ch, out_ch, (size_krn, size_krn), stride=stride, bias=False),
         sl.LIF(tau_mem),
@@ -484,3 +491,264 @@ def save_attention_debug(panel_bgr, out_path, show=False, win_name="Attention de
     if show:
         cv2.imshow(win_name, panel_bgr)
         cv2.waitKey(1)
+
+# -----------------------------------------------------------------------------
+# Hierarchical bottom-up proposal and AP-CLTT top-down selection
+# -----------------------------------------------------------------------------
+def sample_attention_candidates(
+    probability_map,
+    num_candidates,
+    object_mask=None,
+    min_distance_px=0.0,
+    rng=None,
+):
+    """Sample spatially separated candidate targets from a bottom-up map.
+
+    Parameters
+    ----------
+    probability_map : array-like, shape [H, W]
+        Full-image bottom-up probability map.
+    num_candidates : int
+        Maximum number of candidates.
+    object_mask : array-like, optional
+        Restricts candidates to valid object pixels.
+    min_distance_px : float
+        Minimum Euclidean separation between accepted candidates.
+    rng : numpy.random.Generator, optional
+
+    Returns
+    -------
+    np.ndarray, shape [K, 2]
+        Candidate coordinates in ``(row, col)`` order.
+    np.ndarray, shape [K]
+        Original bottom-up probability assigned to each candidate pixel.
+    """
+    probs = np.asarray(probability_map, dtype=np.float64)
+    if probs.ndim != 2:
+        raise ValueError(f"probability_map must be 2-D, got {probs.shape}")
+
+    H, W = probs.shape
+    valid = np.isfinite(probs) & (probs >= 0)
+    if object_mask is not None:
+        mask = np.asarray(object_mask)
+        if mask.shape != (H, W):
+            mask = cv2.resize(
+                (mask > 0).astype(np.uint8),
+                (W, H),
+                interpolation=cv2.INTER_NEAREST,
+            )
+        valid &= mask > 0
+
+    flat_probs = np.where(valid, probs, 0.0).reshape(-1)
+    if flat_probs.sum() <= 0:
+        raise ValueError("No valid probability mass for candidate sampling")
+    flat_probs = flat_probs / flat_probs.sum()
+
+    rng = np.random.default_rng() if rng is None else rng
+    requested = max(1, int(num_candidates))
+    min_distance_px = max(0.0, float(min_distance_px))
+
+    available = flat_probs.copy()
+    accepted = []
+    accepted_probs = []
+
+    for _ in range(requested):
+        total = float(available.sum())
+        if total <= 0:
+            break
+        idx = int(rng.choice(available.size, p=available / total))
+        row, col = np.unravel_index(idx, (H, W))
+        accepted.append((int(row), int(col)))
+        accepted_probs.append(float(probs[row, col]))
+
+        # Remove the selected location and a circular exclusion region.
+        yy, xx = np.ogrid[:H, :W]
+        if min_distance_px > 0:
+            exclusion = (
+                (yy - row) ** 2 + (xx - col) ** 2
+                < min_distance_px ** 2
+            )
+            available[exclusion.reshape(-1)] = 0.0
+        else:
+            available[idx] = 0.0
+
+    if not accepted:
+        idx = int(np.argmax(flat_probs))
+        row, col = np.unravel_index(idx, (H, W))
+        accepted = [(int(row), int(col))]
+        accepted_probs = [float(probs[row, col])]
+
+    return (
+        np.asarray(accepted, dtype=np.int32),
+        np.asarray(accepted_probs, dtype=np.float32),
+    )
+
+
+def run_hierarchical_attention(
+    window,
+    net,
+    device,
+    resolution,
+    num_pyr,
+    beta,
+    object_mask,
+    current_observation,
+    apcltt_scorer,
+    num_candidates=8,
+    min_candidate_distance_px=8.0,
+    alpha=4.0,
+    top_down_normalisation="zscore",
+    rng=None,
+):
+    """Generate bottom-up candidates and select one with the AP-CLTT scorer."""
+    from attention.apcltt import (
+        normalise_candidate_values,
+        softmax_candidate_values,
+    )
+
+    (
+        saliency_map,
+        _,
+        probability_map,
+        saliency_raw,
+        probability_raw,
+    ) = run_attention(
+        window,
+        net,
+        device,
+        resolution,
+        num_pyr,
+        beta,
+        object_mask=object_mask,
+    )
+
+    candidates_rc, candidate_bu_probabilities = sample_attention_candidates(
+        probability_raw,
+        num_candidates=num_candidates,
+        object_mask=object_mask,
+        min_distance_px=min_candidate_distance_px,
+        rng=rng,
+    )
+
+    H, W = int(resolution[0]), int(resolution[1])
+    centre_x = 0.5 * (W - 1)
+    centre_y = 0.5 * (H - 1)
+    candidate_actions_px = np.column_stack(
+        [
+            candidates_rc[:, 1].astype(np.float32) - centre_x,
+            candidates_rc[:, 0].astype(np.float32) - centre_y,
+        ]
+    ).astype(np.float32)
+
+    candidate_targets_xy_px = np.column_stack(
+        [
+            candidates_rc[:, 1].astype(np.float32),
+            candidates_rc[:, 0].astype(np.float32),
+        ]
+    )
+    score_result = apcltt_scorer.score_candidates(
+        current_observation,
+        candidate_actions_px,
+        candidate_targets_xy_px=candidate_targets_xy_px,
+    )
+    utility = np.asarray(score_result.utility, dtype=np.float64)
+    utility_normalised = normalise_candidate_values(
+        utility,
+        method=top_down_normalisation,
+    )
+    top_down_probabilities = softmax_candidate_values(
+        utility_normalised,
+        alpha=float(alpha),
+    )
+
+    rng = np.random.default_rng() if rng is None else rng
+    selected_index = int(
+        rng.choice(len(candidates_rc), p=top_down_probabilities)
+    )
+    selected_coords = tuple(
+        int(v) for v in candidates_rc[selected_index]
+    )
+
+    decision = {
+        "mode": "top_down_apcltt",
+        "score_mode": score_result.score_mode,
+        "candidate_coords_rc": candidates_rc,
+        "candidate_actions_px": candidate_actions_px,
+        "candidate_targets_xy_px": candidate_targets_xy_px,
+        "model_actions": score_result.model_actions,
+        "bottom_up_candidate_probabilities": candidate_bu_probabilities,
+        "current_entropy": float(score_result.current_entropy),
+        "predicted_cosine_similarity": score_result.predicted_cosine_similarity,
+        "predicted_latent_change": score_result.predicted_latent_change,
+        "utility": utility.astype(np.float32),
+        "normalised_utility": utility_normalised.astype(np.float32),
+        "top_down_probabilities": top_down_probabilities.astype(np.float32),
+        "selected_index": selected_index,
+    }
+
+    return (
+        saliency_map,
+        selected_coords,
+        probability_map,
+        saliency_raw,
+        probability_raw,
+        decision,
+    )
+
+
+def make_hierarchical_attention_debug_panel(
+    raw_frame_u8,
+    saliency_map_f32,
+    probs_map,
+    object_mask,
+    peak_x,
+    peak_y,
+    decision,
+):
+    """Attention debug panel with all bottom-up candidates and TD utilities."""
+    panel = make_attention_debug_panel(
+        raw_frame_u8,
+        saliency_map_f32,
+        probs_map,
+        object_mask,
+        peak_x,
+        peak_y,
+    )
+
+    candidates = np.asarray(decision.get("candidate_coords_rc", []))
+    utilities = np.asarray(decision.get("utility", []))
+    td_probs = np.asarray(decision.get("top_down_probabilities", []))
+    selected = int(decision.get("selected_index", -1))
+
+    if candidates.ndim != 2 or candidates.shape[1] != 2:
+        return panel
+
+    tile_width = panel.shape[1] // 4
+    for tile_idx in range(3):
+        x_offset = tile_idx * tile_width
+        for idx, (row, col) in enumerate(candidates):
+            is_selected = idx == selected
+            color = (0, 255, 0) if is_selected else (0, 255, 255)
+            radius = 5 if is_selected else 3
+            cv2.circle(
+                panel,
+                (x_offset + int(col), int(row)),
+                radius,
+                color,
+                1 if not is_selected else 2,
+            )
+            if tile_idx == 2:
+                label = str(idx)
+                if idx < len(utilities) and idx < len(td_probs):
+                    label = f"{idx}:{utilities[idx]:.2f}/{td_probs[idx]:.2f}"
+                cv2.putText(
+                    panel,
+                    label,
+                    (x_offset + int(col) + 3, max(10, int(row) - 3)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.25,
+                    color,
+                    1,
+                    cv2.LINE_AA,
+                )
+    return panel
