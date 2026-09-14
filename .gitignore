@@ -4,17 +4,7 @@ __pycache__/
 .DS_Store
 
 # Generated simulation outputs
-data/renders/
-out/
-logs/
-wandb/
+fovea4k_simulation/out/
 
-# AP-CLTT checkpoints are large. The bundled inference checkpoint is tracked
-# intentionally; new training outputs should remain local or use Git LFS.
-artifacts/
-apcltt/logs/
-
-# Environments
-.venv/
-env/
-*.egg-info/
+# AP-CLTT checkpoints
+apcltt/result_models/

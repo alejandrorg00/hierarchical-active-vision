@@ -1,0 +1,94 @@
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+# Intra-object protocol:
+# - same objects in train and test
+# - first 101 foveations for training
+# - last 25 foveations for held-out testing
+dataset:
+  name: fov_events
+  data_root: "C:\\Users\\c3055922\\Documents\\DATASETS\\FOVEA-4K\\sweep_00000"
+
+  split_mode: foveations
+
+  kwargs:
+    time_range: 1
+    mode: ROI_event_foveation
+    n_total_frames: 126
+    n_train_frames: 101
+    n_test_frames: 25
+    cache_per_object: true
+    max_train_pairs_per_object: null
+
+  dataloader:
+    batch_size: 256
+    num_workers: 4
+    pin_memory: false
+
+transforms:
+  comb: false
+  crop_size: 128
+  center_crop: false
+  imgnet_normalize: false
+  expand_channels: true
+
+model:
+  name: resnet18
+  num_output: 512
+
+  modules:
+    - name: ssl
+      num_layers: 2
+      num_output: 128
+      num_hidden: 2048
+      weight: 1.0
+      temperature: 0.1
+
+    - name: action_predictive
+      num_layers: 2
+      num_output: 128
+      num_hidden: 2048
+      weight: 1.0
+      temperature: 0.1
+      action_size: 2
+      shuffle_action: false
+      zero_action: false
+
+    - name: linear_eval
+
+optimizer:
+  name: adamw
+  lr: 5e-4
+  weight_decay: 1e-6
+
+fabric:
+  precision: 32
+  devices: 1
+  accelerator: gpu
+  strategy: auto
+
+experiment: experiment_1
+results_dir: results
+
+wandb:
+  name: events_simclr_AP_seed${seed}
+  project: Active Foveated Vision
+  entity: alejandrorodriguezgarcia00
+  job_type: train
+  mode: online
+  tags: [events, foveation, simclr, action-predictive, intra-object, dxdy]
+
+test_every: 10
+save_every: 50
+save_model: true
+num_epochs: 100
+seed: 0
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  job:
+    chdir: false

@@ -473,6 +473,7 @@ def render_camera_motion_sequence(
     attention_alpha=4.0,
     attention_top_down_normalisation="zscore",
     apcltt_checkpoint=None,
+    apcltt_cumulative_probe=None,
     apcltt_device=None,
     apcltt_score_mode="latent_change",
     initial_fixation_mode="center",
@@ -878,6 +879,7 @@ def render_camera_motion_sequence(
             apcltt_checkpoint,
             device=scorer_device,
             score_mode=apcltt_score_mode,
+            cumulative_probe_path=apcltt_cumulative_probe,
         )
 
     attention_window = torch.zeros(

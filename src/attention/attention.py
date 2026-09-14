@@ -680,6 +680,16 @@ def run_hierarchical_attention(
         "current_entropy": float(score_result.current_entropy),
         "predicted_cosine_similarity": score_result.predicted_cosine_similarity,
         "predicted_latent_change": score_result.predicted_latent_change,
+        "cumulative_current_entropy": score_result.cumulative_current_entropy,
+        "cumulative_future_entropy": score_result.cumulative_future_entropy,
+        "cumulative_information_gain": score_result.cumulative_information_gain,
+        "cumulative_current_probabilities": (
+            score_result.cumulative_current_probabilities
+        ),
+        "cumulative_future_probabilities": (
+            score_result.cumulative_future_probabilities
+        ),
+        "observed_latent_count": int(score_result.observed_latent_count),
         "utility": utility.astype(np.float32),
         "normalised_utility": utility_normalised.astype(np.float32),
         "top_down_probabilities": top_down_probabilities.astype(np.float32),
