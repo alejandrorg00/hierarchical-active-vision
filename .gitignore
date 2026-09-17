@@ -8,3 +8,9 @@ fovea4k_simulation/out/
 
 # AP-CLTT checkpoints
 apcltt/result_models/
+
+
+analysis/tmp/
+
+tmp/
+
