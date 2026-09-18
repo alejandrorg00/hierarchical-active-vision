@@ -1,0 +1,128 @@
+{
+  "render_parameters": {
+    "background_color": [
+      0.5,
+      0.5,
+      0.5,
+      1.0
+    ],
+    "background_strength": 1.0,
+    "use_persistent_data": true,
+    "transparent_min_bounces": 2,
+    "color_mode": "RGBA",
+    "max_bounces": 2,
+    "render_samples": 256,
+    "use_spatial_splits": true,
+    "transparent_max_bounces": 2,
+    "rendering_device": "GPU",
+    "use_caustics_refractive": false,
+    "resolution_percentage": 100,
+    "denoising_radius": 5,
+    "glossy_bounces": 2,
+    "min_bounces": 2,
+    "transmission_bounces": 2,
+    "use_film_transparent": false,
+    "use_denoising": true,
+    "use_caustics_reflective": false,
+    "resolution": 128
+  },
+  "light_parameters": {
+    "area_light_location": [
+      0,
+      0,
+      5
+    ],
+    "area_light_rotation": [
+      0,
+      0,
+      0
+    ],
+    "area_size_x": 10,
+    "area_size_y": 10,
+    "area_strength": 30,
+    "light_temperature": 6000
+  },
+  "DVS_camera": {
+    "resX": 128,
+    "resY": 128,
+    "pixel_pitch": 0.015,
+    "dvs_th_pos": 0.15,
+    "dvs_th_neg": 0.15,
+    "dvs_th_noise": 0.05,
+    "dvs_latency": 500,
+    "dvs_tau": 300,
+    "dvs_jitter": 100,
+    "dvs_background_rate_on": 0.0001,
+    "dvs_background_rate_off": 0.0001,
+    "dvs_refractory": 40,
+    "focal_length": 50,
+    "sensor_width_mm": 32,
+    "position_world": [
+      0.0,
+      0.0,
+      1.5
+    ],
+    "drift_sigma_deg": [
+      0.01,
+      0.009
+    ],
+    "microsaccade_rate_hz": 10.0,
+    "microsaccade_amp_deg": [
+      0.2,
+      1.0
+    ],
+    "microsaccade_dur_ms": [
+      10,
+      30
+    ],
+    "noise_pos": "",
+    "noise_neg": ""
+  },
+  "Simulation": {
+    "num_frames": 3701,
+    "fps": 1000,
+    "ev_buffer": 0,
+    "evDisplay_buffer": 10000,
+    "evDisplay_render": 0,
+    "evDisplay_display_time": true,
+    "n_foveations": 25
+  },
+  "attention_parameters": {
+    "size_krn": 10,
+    "r0": 2,
+    "rho": 0.05,
+    "theta": 1.5,
+    "n_thetas": 8,
+    "thick": 3,
+    "fltr_resize_perc": [
+      1,
+      1
+    ],
+    "offsetpxs": 0,
+    "offset": [
+      0,
+      0
+    ],
+    "num_pyr": 3,
+    "tau_mem": 0.3,
+    "stride": 1,
+    "out_ch": 1,
+    "beta": 0.0005,
+    "fixation_time": 0.1,
+    "saccade_time": 0.05
+  },
+  "foveation_parameters": {
+    "fov_percent": 0.1,
+    "sigma0": 1e-08,
+    "sigma_max": 50.0,
+    "scales": 6,
+    "sigmab": 20.0
+  },
+  "top_down_controller": {
+    "attention_mode": "top_down",
+    "attention_num_candidates": 10,
+    "apcltt_device": "cuda",
+    "apcltt_checkpoint_template": "experiment_1/events_simclr_AP_seed{seed}/models/epoch_100.pt",
+    "cy_checkpoint_template": "experiment_4/decoders/events_simclr_AP_seed{seed}_Cy_target_projection.pt"
+  }
+}

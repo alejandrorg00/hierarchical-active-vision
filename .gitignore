@@ -3,7 +3,10 @@ __pycache__/
 .ipynb_checkpoints/
 .DS_Store
 
-# Generated simulation outputs
+# Generated test simulation outputs
+out/
+
+# Generated fovea4k simulation outputs
 fovea4k_simulation/out/
 
 # AP-CLTT checkpoints
