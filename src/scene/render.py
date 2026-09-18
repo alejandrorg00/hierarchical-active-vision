@@ -13,24 +13,27 @@ def resolve_initial_fixation_xy(
     manual_xy_px=None,
     rng=None,
 ):
-    """Resolve the initial retinal fixation in the reference camera view.
+    """Resolve the initial camera fixation in the centred reference view.
 
-    Coordinates follow image convention: ``x`` increases to the right and
-    ``y`` increases downwards. The supported modes are deliberately minimal:
+    Supported modes
+    ---------------
+    center
+        Original FOVEA-4K initial camera orientation. No pre-rotation.
 
-    ``center``
-        Preserve the historical camera orientation and start from the retinal
-        centre. ``manual_xy_px`` is ignored.
+    manual
+        Use ``manual_xy_px=(x, y)`` as a reference-plane direction. The
+        coordinate may lie outside the initial object mask or outside the
+        initial image; it is still a valid pinhole-camera direction.
 
-    ``manual``
-        Use the user-provided ``manual_xy_px=(x, y)``. The point must lie
-        inside the automatically rendered object mask.
+    random
+        Sample one reference pixel uniformly from the initial object mask.
+        This is an initialization utility only; it does not alter the later
+        FOVEA-4K attention/saccade dynamics.
 
-    ``random``
-        Sample one pixel uniformly from the automatically rendered object
-        mask. The caller supplies a seeded NumPy generator so that paired
-        policies receive the same initial fixation when they use the same
-        global simulation seed.
+    test
+        Same geometric operation as ``manual`` but named explicitly for the
+        closed-loop protocol: pass the reconstructed FOVEA-4K foveation-102
+        ``(x_ref_px, y_ref_px)``. Out-of-frame values are allowed.
     """
     import numpy as np
 
@@ -43,69 +46,60 @@ def resolve_initial_fixation_xy(
     centre_y = 0.5 * (height - 1)
 
     mode = str(mode).lower()
-    valid_modes = {"center", "manual", "random"}
+    valid_modes = {"center", "manual", "random", "test"}
     if mode not in valid_modes:
         raise ValueError(
-            "initial_fixation_mode must be 'center', 'manual', or "
-            f"'random'; got {mode!r}."
+            "initial_fixation_mode must be 'center', 'manual', 'random', "
+            f"or 'test'; got {mode!r}."
         )
 
     if mode == "center":
         x = int(round(centre_x))
         y = int(round(centre_y))
-        return (x, y), {
+        return (float(centre_x), float(centre_y)), {
+            "inside_sensor": True,
             "inside_object_mask": bool(mask[y, x]),
             "candidate_count": 1,
         }
 
-    if mode == "manual":
+    if mode in {"manual", "test"}:
         if manual_xy_px is None or len(manual_xy_px) != 2:
             raise ValueError(
                 "initial_fixation_xy_px=(x, y) is required when "
-                "initial_fixation_mode='manual'."
+                f"initial_fixation_mode={mode!r}."
             )
 
-        x = int(round(float(manual_xy_px[0])))
-        y = int(round(float(manual_xy_px[1])))
+        x = float(manual_xy_px[0])
+        y = float(manual_xy_px[1])
+        if not np.isfinite([x, y]).all():
+            raise ValueError("initial_fixation_xy_px must contain finite values.")
 
-        if not (0 <= x < width and 0 <= y < height):
-            raise ValueError(
-                f"Manual initial fixation {(x, y)} is outside the "
-                f"{width}x{height} image."
-            )
-
-        if not mask[y, x]:
-            mask_ys, mask_xs = np.nonzero(mask)
-            nearest_index = int(
-                np.argmin((mask_xs - x) ** 2 + (mask_ys - y) ** 2)
-            )
-            nearest = (
-                int(mask_xs[nearest_index]),
-                int(mask_ys[nearest_index]),
-            )
-            raise ValueError(
-                f"Manual initial fixation {(x, y)} is outside the object "
-                f"mask. Nearest valid mask pixel: {nearest}."
-            )
+        inside_sensor = (0.0 <= x < width) and (0.0 <= y < height)
+        inside_object_mask = False
+        if inside_sensor:
+            xi = int(np.clip(round(x), 0, width - 1))
+            yi = int(np.clip(round(y), 0, height - 1))
+            inside_object_mask = bool(mask[yi, xi])
 
         return (x, y), {
-            "inside_object_mask": True,
+            "inside_sensor": bool(inside_sensor),
+            "inside_object_mask": bool(inside_object_mask),
             "candidate_count": 1,
         }
 
-    # mode == "random": sample uniformly over the complete object mask.
+    # mode == "random": uniform sample over the complete initial object mask.
     candidate_yx = np.argwhere(mask)
     if len(candidate_yx) == 0:
         raise ValueError("The object mask contains no valid fixation pixels.")
-
     if rng is None:
         rng = np.random.default_rng()
 
     selected_index = int(rng.integers(0, len(candidate_yx)))
     y, x = candidate_yx[selected_index]
-
     mask_ys, mask_xs = np.nonzero(mask)
-    return (int(x), int(y)), {
+
+    return (float(x), float(y)), {
+        "inside_sensor": True,
         "inside_object_mask": True,
         "candidate_count": int(len(candidate_yx)),
         "object_bbox_xyxy": [
@@ -115,7 +109,6 @@ def resolve_initial_fixation_xy(
             int(mask_ys.max()),
         ],
     }
-
 
 def _prepare_scene(
     object_path,
@@ -221,20 +214,20 @@ def render_still(
     object_path,
     output_path,
     dataset_type="toys",
-    resolution=256,
-    samples=1,
+    resolution=128,
+    samples=256,
     use_gpu=True,
     gpu_index=0,
     object_target_size=0.45,
     object_azimuth_deg=315.0,
     object_elevation_deg=30.0,
-    camera_position=(0.0, -0.25, 1.5),
+    camera_position=(0.0, 0.0, 1.5),
     camera_target=(0.0, 0.0, 0.0),
     focal_length=50.0,
     sensor_width_mm=32.0,
     light_location=(0.0, 0.0, 5.0),
     light_size=10.0,
-    light_strength=50.0,
+    light_strength=30.0,
     light_temperature=6000.0,
     initial_fixation_mode="center",
     initial_fixation_xy_px=None,
@@ -250,8 +243,12 @@ def render_still(
         Preserve the original centred camera orientation.
 
     ``manual``
-        Use ``initial_fixation_xy_px=(x, y)`` in the reference render. The
-        coordinate must lie inside the automatically rendered object mask.
+        Use ``initial_fixation_xy_px=(x, y)`` in the reference plane. The
+        coordinate may lie outside the initial mask or image.
+
+    ``test``
+        Same as manual, intended for a reconstructed FOVEA-4K foveation-102
+        reference-plane coordinate.
 
     ``random``
         Sample one reference pixel uniformly from the object mask. The same
@@ -327,12 +324,10 @@ def render_still(
         reference_mask.astype(np.uint8) * 255,
     )
 
-    # Match the initial-fixation random stream used by the full sequence.
-    seed_sequence = np.random.SeedSequence(int(seed))
-    initial_fixation_seed_sequence = seed_sequence.spawn(5)[4]
-    initial_fixation_rng = np.random.default_rng(
-        initial_fixation_seed_sequence
-    )
+    # Initialization utility only. The original simulator has no random
+    # initial-fixation mode, so this RNG is intentionally isolated from the
+    # later FOVEA-4K dynamics.
+    initial_fixation_rng = np.random.default_rng(int(seed))
 
     initial_fixation_xy, initial_selection_info = resolve_initial_fixation_xy(
         reference_mask,
@@ -396,7 +391,7 @@ def render_still(
     initial_fixation_info = {
         "mode": str(initial_fixation_mode).lower(),
         "seed": int(seed),
-        "reference_target_xy_px": [int(initial_x), int(initial_y)],
+        "reference_target_xy_px": [float(initial_x), float(initial_y)],
         "retinal_centre_xy_px": [
             float(0.5 * (int(resolution) - 1)),
             float(0.5 * (int(resolution) - 1)),
@@ -423,22 +418,22 @@ def render_camera_motion_sequence(
     dataset_type="toys",
     num_frames=100,
     fps=1000,
-    resolution=256,
-    samples=1,
+    resolution=128,
+    samples=256,
     use_gpu=True,
     gpu_index=0,
     object_target_size=0.45,
     object_azimuth_deg=315.0,
     object_elevation_deg=30.0,
-    camera_position=(0.0, -0.25, 2.0),
+    camera_position=(0.0, 0.0, 1.5),
     camera_target=(0.0, 0.0, 0.0),
     focal_length=50.0,
     sensor_width_mm=32.0,
     light_location=(0.0, 0.0, 5.0),
     light_size=10.0,
-    light_strength=50.0,
+    light_strength=30.0,
     light_temperature=6000.0,
-    drift_sigma_deg=(0.10, 0.09),
+    drift_sigma_deg=(0.01, 0.009),
     microsaccade_rate_hz=10.0,
     microsaccade_amp_deg=(0.2, 1.0),
     microsaccade_dur_ms=(10, 30),
@@ -468,14 +463,10 @@ def render_camera_motion_sequence(
     attention_out_ch=1,
     attention_beta=0.0005,
     attention_mode="bottom_up",
-    attention_num_candidates=8,
-    attention_min_candidate_distance_px=8.0,
-    attention_alpha=4.0,
-    attention_top_down_normalisation="zscore",
+    attention_num_candidates=10,
     apcltt_checkpoint=None,
-    apcltt_cumulative_probe=None,
+    cy_checkpoint=None,
     apcltt_device=None,
-    apcltt_score_mode="latent_change",
     initial_fixation_mode="center",
     initial_fixation_xy_px=None,
     fixation_time_s=0.1,
@@ -496,8 +487,10 @@ def render_camera_motion_sequence(
     simulate_attention=True,
     simulate_foveation=True,
     save_rgb_frames=True,
-    save_object_masks=False,
-    save_debug=True,
+    save_events=True,
+    save_attention=True,
+    save_gifs=True,
+    save_initial_fixation=True,
     show_windows=False,
     clean_output=True,
     seed=0,
@@ -513,8 +506,10 @@ def render_camera_motion_sequence(
     Attention and foveations are then computed around the current retinal
     centre, and the selected target launches a physical camera saccade lasting
     ``saccade_time_s`` seconds. Events generated during the physical saccade
-    continue updating the global DVS stream, but are not accumulated for the
-    next attention decision or its foveations, matching ActiveVisSim.
+    continue updating the DVS state, but are not accumulated for the next
+    attention decision or its foveations, matching ActiveVisSim. When
+    ``save_events=True``, the complete DVS stream is also retained in
+    ``EVENTS/events.dat``.
 
     This backend intentionally exposes no open-loop/closed-loop switch.
     """
@@ -577,13 +572,17 @@ def render_camera_motion_sequence(
             raise ValueError(
                 "attention_mode='top_down' requires apcltt_checkpoint"
             )
+        if cy_checkpoint is None:
+            raise ValueError(
+                "attention_mode='top_down' requires cy_checkpoint"
+            )
         if not simulate_foveation:
             raise ValueError(
                 "Top-down AP-CLTT requires simulate_foveation=True because "
                 "the bundled model was trained on event foveations."
             )
-        if int(attention_num_candidates) < 2:
-            raise ValueError("Top-down attention requires at least two candidates")
+        if int(attention_num_candidates) < 1:
+            raise ValueError("attention_num_candidates must be at least 1")
 
     num_frames = int(num_frames)
     fps = int(fps)
@@ -621,10 +620,7 @@ def render_camera_motion_sequence(
         shutil.rmtree(output_dir)
 
     dirs = {
-        "frames": output_dir / "frames",
-        "masks": output_dir / "masks",
-        "event_vis": output_dir / "events" / "visualization",
-        "attention": output_dir / "attention",
+        # Dataset outputs
         "rgb_crop": output_dir / "RGB" / "crops",
         "rgb_black": output_dir / "RGB" / "fov_black",
         "rgb_blur": output_dir / "RGB" / "fov_blur",
@@ -633,44 +629,52 @@ def render_camera_motion_sequence(
         "lum_blur": output_dir / "LUM" / "fov_blur",
         "event_crop": output_dir / "EVENTS" / "crops",
         "event_fov": output_dir / "EVENTS" / "fov_events",
+
+        # Optional initial-fixation report
         "initial": output_dir / "initial_fixation",
+
+        # Visualization / inspection
+        "frames": output_dir / "visualization" / "frames",
+        "masks": output_dir / "visualization" / "masks",
+        "event_vis": output_dir / "visualization" / "events",
+        "attention": output_dir / "visualization" / "attention",
+        "gifs": output_dir / "visualization" / "gifs",
+
+        # Temporary runtime files
         "tmp": output_dir / "tmp",
     }
 
-    for directory in dirs.values():
+    required_dirs = [
+        dirs["rgb_crop"],
+        dirs["rgb_black"],
+        dirs["rgb_blur"],
+        dirs["lum_crop"],
+        dirs["lum_black"],
+        dirs["lum_blur"],
+        dirs["event_crop"],
+        dirs["event_fov"],
+        dirs["masks"],
+        dirs["tmp"],
+    ]
+
+    if save_rgb_frames:
+        required_dirs.append(dirs["frames"])
+    if save_events:
+        required_dirs.append(dirs["event_vis"])
+    if save_attention:
+        required_dirs.append(dirs["attention"])
+    if save_gifs:
+        required_dirs.append(dirs["gifs"])
+    if save_initial_fixation:
+        required_dirs.append(dirs["initial"])
+
+    for directory in required_dirs:
         directory.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
-    # Independent random streams
+    # Initial-fixation RNG (API extension only)
     # ------------------------------------------------------------------
-    seed_sequence = np.random.SeedSequence(int(seed))
-    (
-        dvs_seed_sequence,
-        motion_seed_sequence,
-        foveation_seed_sequence,
-        attention_seed_sequence,
-        initial_fixation_seed_sequence,
-    ) = seed_sequence.spawn(5)
-
-    dvs_rng = np.random.default_rng(dvs_seed_sequence)
-    foveation_rng = np.random.default_rng(foveation_seed_sequence)
-    initial_fixation_rng = np.random.default_rng(
-        initial_fixation_seed_sequence
-    )
-
-    motion_seed = int(
-        motion_seed_sequence.generate_state(
-            1,
-            dtype=np.uint32,
-        )[0]
-    )
-    attention_seed = int(
-        attention_seed_sequence.generate_state(
-            1,
-            dtype=np.uint32,
-        )[0]
-    )
-    attention_rng = np.random.default_rng(attention_seed_sequence)
+    initial_fixation_rng = np.random.default_rng(int(seed))
 
     # ------------------------------------------------------------------
     # Scene and camera motion
@@ -703,17 +707,23 @@ def render_camera_motion_sequence(
         microsaccade_amp_deg=microsaccade_amp_deg,
         microsaccade_dur_ms=microsaccade_dur_ms,
         drift_freeze_during_ms=drift_freeze_during_ms,
-        seed=motion_seed,
+        seed=int(seed),
     )
 
     # ------------------------------------------------------------------
     # Initial retinal fixation
     # ------------------------------------------------------------------
-    reference_rgb_path = dirs["initial"] / "reference_centered_view.png"
-    reference_mask_path = dirs["initial"] / "reference_object_mask.png"
-    reference_marked_path = dirs["initial"] / "reference_selected_fixation.png"
-    fixated_rgb_path = dirs["initial"] / "initial_fixated_view.png"
-    fixated_mask_path = dirs["initial"] / "initial_fixated_mask.png"
+    initial_work_dir = (
+        dirs["initial"]
+        if save_initial_fixation
+        else dirs["tmp"]
+    )
+
+    reference_rgb_path = initial_work_dir / "reference_centered_view.png"
+    reference_mask_path = initial_work_dir / "reference_object_mask.png"
+    reference_marked_path = initial_work_dir / "reference_selected_fixation.png"
+    fixated_rgb_path = initial_work_dir / "initial_fixated_view.png"
+    fixated_mask_path = initial_work_dir / "initial_fixated_mask.png"
 
     scene.render.filepath = str(reference_rgb_path)
     bpy.ops.render.render(write_still=True)
@@ -791,30 +801,44 @@ def render_camera_motion_sequence(
     initial_fixation_info = {
         "mode": str(initial_fixation_mode).lower(),
         "seed": int(seed),
-        "reference_target_xy_px": [int(initial_x), int(initial_y)],
+        "reference_target_xy_px": [float(initial_x), float(initial_y)],
         "retinal_centre_xy_px": [
             float(0.5 * (resolution - 1)),
             float(0.5 * (resolution - 1)),
         ],
         **initial_selection_info,
         **initial_motion_info,
-        "reference_centered_view": str(reference_rgb_path),
-        "reference_object_mask": str(reference_mask_path),
-        "reference_selected_fixation": str(reference_marked_path),
-        "initial_fixated_view": str(fixated_rgb_path),
-        "initial_fixated_mask": str(fixated_mask_path),
+        "reference_centered_view": (
+            str(reference_rgb_path) if save_initial_fixation else None
+        ),
+        "reference_object_mask": (
+            str(reference_mask_path) if save_initial_fixation else None
+        ),
+        "reference_selected_fixation": (
+            str(reference_marked_path) if save_initial_fixation else None
+        ),
+        "initial_fixated_view": (
+            str(fixated_rgb_path) if save_initial_fixation else None
+        ),
+        "initial_fixated_mask": (
+            str(fixated_mask_path) if save_initial_fixation else None
+        ),
     }
 
-    initial_fixation_json_path = output_dir / "initial_fixation.json"
-    initial_fixation_json_path.write_text(
-        json.dumps(initial_fixation_info, indent=2),
-        encoding="utf-8",
-    )
+    initial_fixation_json_path = None
+    if save_initial_fixation:
+        initial_fixation_json_path = (
+            dirs["initial"] / "initial_fixation.json"
+        )
+        initial_fixation_json_path.write_text(
+            json.dumps(initial_fixation_info, indent=2),
+            encoding="utf-8",
+        )
 
     # ------------------------------------------------------------------
     # DVS
     # ------------------------------------------------------------------
-    dvs = DvsSensor("Sensor", rng=dvs_rng)
+    dvs = DvsSensor("Sensor")
     dvs.set_shape(resolution, resolution)
     dvs.set_dvs_sensor(
         th_pos=float(dvs_th_pos),
@@ -828,6 +852,10 @@ def render_camera_motion_sequence(
         ref=float(dvs_refractory_us),
     )
 
+    # The original FOVEA-4K online script reinitialises comparator thresholds
+    # once after set_dvs_sensor(). Preserve that behaviour exactly.
+    dvs.init_thresholds()
+
     if dvs_noise_pos_path and dvs_noise_neg_path:
         dvs.init_bgn_hist(
             str(dvs_noise_pos_path),
@@ -837,10 +865,6 @@ def render_camera_motion_sequence(
     # ------------------------------------------------------------------
     # Attention
     # ------------------------------------------------------------------
-    torch.manual_seed(attention_seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(attention_seed)
-
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
@@ -877,9 +901,8 @@ def render_camera_motion_sequence(
         scorer_device = apcltt_device if apcltt_device is not None else device
         apcltt_scorer = APCLTTTopDownScorer.from_checkpoint(
             apcltt_checkpoint,
+            cy_checkpoint_path=cy_checkpoint,
             device=scorer_device,
-            score_mode=apcltt_score_mode,
-            cumulative_probe_path=apcltt_cumulative_probe,
         )
 
     attention_window = torch.zeros(
@@ -899,7 +922,11 @@ def render_camera_motion_sequence(
     scene.frame_end = num_frames - 1
     scene.render.fps = fps
 
-    global_events = EventBuffer(int(event_buffer_size))
+    global_events = (
+        EventBuffer(int(event_buffer_size))
+        if save_events
+        else None
+    )
 
     event_crop = (
         EventBuffer(int(event_buffer_size))
@@ -922,7 +949,7 @@ def render_camera_motion_sequence(
             display_time=True,
             show_window=bool(show_windows),
         )
-        if save_debug
+        if (save_events or show_windows)
         else None
     )
 
@@ -935,20 +962,27 @@ def render_camera_motion_sequence(
         (num_frames, 3),
         dtype=np.float64,
     )
-    saccades = []
+    saccades_dxdy = []
+    saccades_dang = []
     top_down_decisions = []
-    metadata = []
+    metadata = [] if save_rgb_frames else None
 
     # ------------------------------------------------------------------
     # Online frame-by-frame simulation
     # ------------------------------------------------------------------
     for frame_index in range(num_frames):
-        scene.frame_set(frame_index)
-
         # Updates drift, microsaccades and any active attention saccade.
         motion_info = motion.update_time(dt_s)
         timestamp_us = frame_index * dt_us
 
+        # Original FOVEA-4K debug trajectory stores eye-controller angles.
+        trajectory[frame_index] = [
+            timestamp_us,
+            float(motion_info["pan_rad"]),
+            float(motion_info["tilt_rad"]),
+        ]
+
+        # Optional metadata only; does not enter the simulation dynamics.
         target_world = obj.matrix_world.translation
         object_x, object_y = blender_scene.world_to_pixel(
             scene,
@@ -957,11 +991,6 @@ def render_camera_motion_sequence(
             resolution,
             resolution,
         )
-        trajectory[frame_index] = [
-            timestamp_us,
-            object_x,
-            object_y,
-        ]
 
         frame_path = (
             dirs["frames"]
@@ -989,22 +1018,6 @@ def render_camera_motion_sequence(
             cv2.imshow("RGB render", frame_bgr)
             cv2.waitKey(1)
 
-        if save_object_masks:
-            mask_path = (
-                dirs["masks"]
-                / f"mask_{frame_index:05d}.png"
-            )
-            frame_mask = (
-                blender_scene.render_object_mask_current_view(
-                    scene,
-                    mask_path,
-                )
-            )
-            cv2.imwrite(
-                str(mask_path),
-                frame_mask.astype(np.uint8) * 255,
-            )
-
         event_count = 0
         attention_x = None
         attention_y = None
@@ -1028,7 +1041,8 @@ def render_camera_motion_sequence(
 
             # ActiveVisSim retains the full DVS stream, including events
             # generated while the camera is physically saccading.
-            global_events.increase_ev(packet)
+            if global_events is not None:
+                global_events.increase_ev(packet)
 
             if state == "STATE_FIXATE":
                 if packet.i > 0:
@@ -1080,14 +1094,13 @@ def render_camera_motion_sequence(
                             resolution,
                             ts_default_us=timestamp_us,
                             mode="resample_unique",
-                            rng=foveation_rng,
                         )
 
                 fixation_elapsed_us += dt_us
 
                 if fixation_elapsed_us >= fixation_us:
                     mask_path = (
-                        dirs["tmp"]
+                        dirs["masks"]
                         / f"mask_{frame_index:05d}.png"
                     )
                     object_mask = (
@@ -1095,6 +1108,10 @@ def render_camera_motion_sequence(
                             scene,
                             mask_path,
                         )
+                    )
+                    cv2.imwrite(
+                        str(mask_path),
+                        object_mask.astype(np.uint8) * 255,
                     )
 
                     if attention_mode == "top_down":
@@ -1123,14 +1140,6 @@ def render_camera_motion_sequence(
                             current_event_observation,
                             apcltt_scorer,
                             num_candidates=int(attention_num_candidates),
-                            min_candidate_distance_px=float(
-                                attention_min_candidate_distance_px
-                            ),
-                            alpha=float(attention_alpha),
-                            top_down_normalisation=str(
-                                attention_top_down_normalisation
-                            ),
-                            rng=attention_rng,
                         )
                     else:
                         (
@@ -1151,15 +1160,19 @@ def render_camera_motion_sequence(
 
                     attention_x = int(salmax_coords[1])
                     attention_y = int(salmax_coords[0])
-                    centre_x = 0.5 * (resolution - 1)
-                    centre_y = 0.5 * (resolution - 1)
-                    action_dx = float(attention_x - centre_x)
-                    action_dy = float(attention_y - centre_y)
-                    saccades.append(
+                    # Exact action convention used by the original
+                    # saccades_dxdy.dat and by the AP-CLTT dataloader.
+                    cx = resolution // 2
+                    cy = resolution // 2
+                    fx = float(attention_x)
+                    fy = float(attention_y)
+                    action_dx = fx - float(cx)
+                    action_dy = float(cy) - fy
+                    saccades_dxdy.append(
                         [
                             timestamp_us,
-                            attention_x,
-                            attention_y,
+                            fx,
+                            fy,
                             action_dx,
                             action_dy,
                         ]
@@ -1179,7 +1192,7 @@ def render_camera_motion_sequence(
                                 serialisable_decision[key] = value
                         top_down_decisions.append(serialisable_decision)
 
-                    if save_debug:
+                    if save_attention or show_windows:
                         raw_u8 = (
                             attention_window.detach()
                             .cpu()
@@ -1212,14 +1225,15 @@ def render_camera_motion_sequence(
                                 attention_decision,
                             )
 
-                        attention_path = (
-                            dirs["attention"]
-                            / f"attention_{frame_index:05d}.png"
-                        )
-                        cv2.imwrite(
-                            str(attention_path),
-                            panel,
-                        )
+                        if save_attention:
+                            attention_path = (
+                                dirs["attention"]
+                                / f"attention_{frame_index:05d}.png"
+                            )
+                            cv2.imwrite(
+                                str(attention_path),
+                                panel,
+                            )
 
                         if show_windows:
                             cv2.imshow("Attention", panel)
@@ -1399,6 +1413,14 @@ def render_camera_motion_sequence(
                             "attention-driven saccade."
                         )
 
+                    saccades_dang.append(
+                        [
+                            timestamp_us,
+                            float(motion._sac_target_pan),
+                            float(motion._sac_target_tilt),
+                        ]
+                    )
+
                     state = "STATE_SACCADE"
                     attention_window.zero_()
                     fixation_elapsed_us = 0
@@ -1416,7 +1438,7 @@ def render_camera_motion_sequence(
                     packet,
                     dt_us,
                 )
-                if did_render:
+                if did_render and save_events:
                     event_path = (
                         dirs["event_vis"]
                         / f"events_{event_png_idx:05d}.png"
@@ -1426,35 +1448,36 @@ def render_camera_motion_sequence(
                     )
                     event_png_idx += 1
 
-        metadata.append(
-            {
-                "frame": frame_index,
-                "time_us": timestamp_us,
-                "state": state,
-                "events": event_count,
-                "object_x_px": object_x,
-                "object_y_px": object_y,
-                "attention_x_px": attention_x,
-                "attention_y_px": attention_y,
-                "attention_mode": attention_mode,
-                "initial_fixation_mode": initial_fixation_info["mode"],
-                "initial_reference_x_px": initial_x,
-                "initial_reference_y_px": initial_y,
-                "top_down_current_entropy": (
-                    None if attention_decision is None
-                    else attention_decision.get("current_entropy")
-                ),
-                "top_down_selected_utility": (
-                    None if attention_decision is None
-                    else float(
-                        attention_decision["utility"][
-                            attention_decision["selected_index"]
-                        ]
-                    )
-                ),
-                **motion_info,
-            }
-        )
+        if save_rgb_frames:
+            metadata.append(
+                {
+                    "frame": frame_index,
+                    "time_us": timestamp_us,
+                    "state": state,
+                    "events": event_count,
+                    "object_x_px": object_x,
+                    "object_y_px": object_y,
+                    "attention_x_px": attention_x,
+                    "attention_y_px": attention_y,
+                    "attention_mode": attention_mode,
+                    "initial_fixation_mode": initial_fixation_info["mode"],
+                    "initial_reference_x_px": initial_x,
+                    "initial_reference_y_px": initial_y,
+                    "top_down_current_entropy": (
+                        None if attention_decision is None
+                        else attention_decision.get("current_entropy")
+                    ),
+                    "top_down_selected_information_gain": (
+                        None if attention_decision is None
+                        else float(
+                            attention_decision["information_gain"][
+                                attention_decision["selected_index"]
+                            ]
+                        )
+                    ),
+                    **motion_info,
+                }
+            )
 
     if show_windows:
         cv2.destroyAllWindows()
@@ -1462,10 +1485,14 @@ def render_camera_motion_sequence(
     # ------------------------------------------------------------------
     # Save numerical outputs
     # ------------------------------------------------------------------
-    output_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path = None
 
-    metadata_path = output_dir / "frame_metadata.csv"
-    if metadata:
+    if save_rgb_frames and metadata:
+        metadata_path = (
+            output_dir
+            / "frame_metadata.csv"
+        )
+
         with metadata_path.open(
             "w",
             newline="",
@@ -1473,8 +1500,11 @@ def render_camera_motion_sequence(
         ) as file:
             writer = csv.DictWriter(
                 file,
-                fieldnames=list(metadata[0].keys()),
+                fieldnames=list(
+                    metadata[0].keys()
+                ),
             )
+
             writer.writeheader()
             writer.writerows(metadata)
 
@@ -1483,30 +1513,33 @@ def render_camera_motion_sequence(
         trajectory_path,
         trajectory,
         fmt=["%.0f", "%.6f", "%.6f"],
-        header="t_us x_px y_px",
+        header="t_us pan_rad tilt_rad",
         comments="",
     )
 
-    saccades_array = np.asarray(
-        saccades,
+    saccades_dxdy_array = np.asarray(
+        saccades_dxdy,
         dtype=np.float64,
     ).reshape(-1, 5)
-
-    saccades_path = output_dir / "saccades.dat"
+    saccades_dxdy_path = output_dir / "saccades_dxdy.dat"
     np.savetxt(
-        saccades_path,
-        saccades_array,
+        saccades_dxdy_path,
+        saccades_dxdy_array,
         fmt=["%.0f", "%.6f", "%.6f", "%.6f", "%.6f"],
-        header="t_us target_x_px target_y_px dx_px dy_px",
+        header="t_us fx_px fy_px dx_px dy_px",
         comments="",
     )
 
-    attention_targets_path = output_dir / "attention_targets.dat"
+    saccades_dang_array = np.asarray(
+        saccades_dang,
+        dtype=np.float64,
+    ).reshape(-1, 3)
+    saccades_dang_path = output_dir / "saccades_dang.dat"
     np.savetxt(
-        attention_targets_path,
-        saccades_array,
-        fmt=["%.0f", "%.6f", "%.6f", "%.6f", "%.6f"],
-        header="t_us target_x_px target_y_px dx_px dy_px",
+        saccades_dang_path,
+        saccades_dang_array,
+        fmt=["%.0f", "%.6f", "%.6f"],
+        header="t_us pan_rad tilt_rad",
         comments="",
     )
 
@@ -1516,33 +1549,54 @@ def render_camera_motion_sequence(
             for decision in top_down_decisions:
                 file.write(json.dumps(decision) + "\n")
 
-    events_path = output_dir / "events.dat"
-    global_events.write(
-        str(events_path),
-        width=resolution,
-        height=resolution,
-    )
+    events_path = None
+    if save_events and global_events is not None:
+        events_path = dirs["events_vis"] / "events.dat"
+        global_events.write(
+            str(events_path),
+            width=resolution,
+            height=resolution,
+        )
 
     results = {
         "output_dir": str(output_dir),
-        "frames_dir": str(dirs["frames"]),
-        "masks_dir": (
-            str(dirs["masks"])
-            if save_object_masks
-            else None
+        "frames_dir": (
+            str(dirs["frames"]) if save_rgb_frames else None
         ),
-        "metadata_csv": str(metadata_path),
+        "masks_dir": str(dirs["masks"]),
+        "events_visualization_dir": (
+            str(dirs["event_vis"]) if save_events else None
+        ),
+        "attention_visualization_dir": (
+            str(dirs["attention"]) if save_attention else None
+        ),
+        "gifs_dir": (
+            str(dirs["gifs"]) if save_gifs else None
+        ),
+        "metadata_csv": (str(metadata_path)if metadata_path is not None else None),        
         "trajectory_dat": str(trajectory_path),
-        "saccades_dat": str(saccades_path),
-        "attention_targets_dat": str(attention_targets_path),
+        "saccades_dxdy_dat": str(saccades_dxdy_path),
+        "saccades_dang_dat": str(saccades_dang_path),
+        # Compatibility alias for earlier HAV notebooks.
+        "saccades_dat": str(saccades_dxdy_path),
         "top_down_decisions_jsonl": (
             str(top_down_path) if top_down_decisions else None
         ),
-        "events_dat": str(events_path),
+        "events_dat": (
+            str(events_path) if events_path is not None else None
+        ),
         "initial_fixation": initial_fixation_info,
-        "initial_fixation_json": str(initial_fixation_json_path),
-        "initial_fixation_reference_png": str(reference_marked_path),
-        "initial_fixated_view_png": str(fixated_rgb_path),
+        "initial_fixation_json": (
+            str(initial_fixation_json_path)
+            if initial_fixation_json_path is not None
+            else None
+        ),
+        "initial_fixation_reference_png": (
+            str(reference_marked_path) if save_initial_fixation else None
+        ),
+        "initial_fixated_view_png": (
+            str(fixated_rgb_path) if save_initial_fixation else None
+        ),
 
         # Main sequence GIFs
         "rgb_gif": None,
@@ -1659,19 +1713,27 @@ def render_camera_motion_sequence(
         ),
     ]
 
-    for key, directory, filename, pattern, gif_fps in gif_specs:
-        if list(directory.glob(pattern)):
-            gif_path = directory / filename
-            blender_scene.pngs_to_gif(
-                directory,
-                gif_path,
-                fps=gif_fps,
-                pattern=pattern,
-            )
-            results[key] = str(gif_path)
+    if save_gifs:
+        for key, directory, filename, pattern, gif_fps in gif_specs:
+            if list(directory.glob(pattern)):
+                gif_path = dirs["gifs"] / filename
+                blender_scene.pngs_to_gif(
+                    directory,
+                    gif_path,
+                    fps=gif_fps,
+                    pattern=pattern,
+                )
+                results[key] = str(gif_path)
 
     # Backwards-compatible names used by earlier notebook versions.
     results["rgb_foveation_gif"] = results["rgb_black_gif"]
     results["event_foveation_gif"] = results["event_fov_gif"]
+
+    # Temporary files are implementation details only.
+    if dirs["tmp"].exists():
+        shutil.rmtree(
+            dirs["tmp"],
+            ignore_errors=True,
+        )
 
     return results

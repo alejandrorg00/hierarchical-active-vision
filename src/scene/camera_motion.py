@@ -76,6 +76,36 @@ class ActiveVisCameraMotion:
     def is_microsaccading(self):
         return bool(self._ms_active)
 
+    def get_eye_angles(self):
+        """Current controller pan/tilt in radians."""
+        pan = float(
+            self._base_pan
+            + self._drift_pan
+            + self._ms_pan
+            + self._sac_pan
+        )
+        tilt = float(
+            self._base_tilt
+            + self._drift_tilt
+            + self._ms_tilt
+            + self._sac_tilt
+        )
+        return pan, tilt
+
+    def get_eye_pixel(self, width, height):
+        """Map the current controller angles back to retinal pixels."""
+        cx = 0.5 * (width - 1)
+        cy = 0.5 * (height - 1)
+        ax = float(self.cam.data.angle_x)
+        ay = float(self.cam.data.angle_y)
+        pan, tilt = self.get_eye_angles()
+
+        dx = cx * (math.tan(pan) / (math.tan(ax / 2.0) + 1e-12))
+        dy = cy * (-math.tan(tilt) / (math.tan(ay / 2.0) + 1e-12))
+        x_px = float(np.clip(cx + dx, 0.0, width - 1.0))
+        y_px = float(np.clip(cy + dy, 0.0, height - 1.0))
+        return x_px, y_px
+
     def pixel_to_angle(self, x_px, y_px, width, height):
         cx = 0.5 * (width - 1)
         cy = 0.5 * (height - 1)

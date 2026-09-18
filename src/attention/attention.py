@@ -2,7 +2,8 @@
 """
 Alejandro Rodriguez-Garcia 01/02/2026
 
-    Adapted from CTU-EDNeuromorphic (Giulia D'Angelo). 
+    Adapted from CTU-EDNeuromorphic (Giulia D'Angelo).
+    https://github.com/GiuliaDAngelo/CTU-EDNeuromorphic/tree/main
 
     It implements an event-driven attention mechanism that transforms
     DVS event windows into a multi-scale pyramid and processes them through a 
@@ -252,9 +253,8 @@ def run_attention(window, net, device, resolution, num_pyr, beta: float = 0.0, o
     - Probabilities are computed normally over the full image.
     - If object_mask is provided, sampling is restricted to pixels inside the mask,
       but using the original full-image probabilities as weights.
-    - For visualization, the original full-image softmax is multiplied by the
-      silhouette mask without renormalizing. Sampling and plotting therefore
-      remain separate operations. The debug panel overlays the mask contour.
+    - For visualization, probs_vis is always the full-image probability map.
+      The mask is only used later as an overlay contour in the debug panel.
 
     Returns
     -------
@@ -263,8 +263,7 @@ def run_attention(window, net, device, resolution, num_pyr, beta: float = 0.0, o
     salmax_coords : tuple
         (row, col) coordinates of selected peak.
     probs_vis : np.ndarray, float32, shape [H, W]
-        Full-image softmax cropped by the silhouette mask for plotting, without
-        renormalization. If no mask is provided, this is the full softmax map.
+        Full-image probability map for plotting.
     sal_raw : np.ndarray, float32, shape [H, W]
         Raw saliency/grouping map before visualization normalization.
     probs_raw : np.ndarray, float32, shape [H, W]
@@ -363,13 +362,8 @@ def run_attention(window, net, device, resolution, num_pyr, beta: float = 0.0, o
     else:
         sal_vis = ((sal_raw - sal_raw.min()) / (den + 1e-8) * 255.0).astype(np.uint8)
 
-    # Plot the unmodified full-image softmax cropped only by the silhouette.
-    # Do not renormalize after masking: plotting and sampling are distinct.
-    if mask_2d is not None:
-        mask_np = mask_2d.detach().cpu().numpy().astype(np.float32)
-        probs_vis = probs_raw * mask_np
-    else:
-        probs_vis = probs_raw.copy()
+    # Always plot the full probability map
+    probs_vis = probs_raw.copy()
 
     return sal_vis, salmax_coords, probs_vis, sal_raw, probs_raw
 
@@ -493,95 +487,98 @@ def save_attention_debug(panel_bgr, out_path, show=False, win_name="Attention de
         cv2.waitKey(1)
 
 # -----------------------------------------------------------------------------
-# Hierarchical bottom-up proposal and AP-CLTT top-down selection
+# Hierarchical extension: original bottom-up proposals + AP-CLTT selection
 # -----------------------------------------------------------------------------
 def sample_attention_candidates(
     probability_map,
     num_candidates,
     object_mask=None,
-    min_distance_px=0.0,
-    rng=None,
+    device=None,
+    first_candidate_rc=None,
 ):
-    """Sample spatially separated candidate targets from a bottom-up map.
+    """Draw K candidates from the original bottom-up fixation distribution.
 
-    Parameters
-    ----------
-    probability_map : array-like, shape [H, W]
-        Full-image bottom-up probability map.
-    num_candidates : int
-        Maximum number of candidates.
-    object_mask : array-like, optional
-        Restricts candidates to valid object pixels.
-    min_distance_px : float
-        Minimum Euclidean separation between accepted candidates.
-    rng : numpy.random.Generator, optional
+    This is deliberately a *sampling extension only* of ``run_attention``:
 
-    Returns
-    -------
-    np.ndarray, shape [K, 2]
-        Candidate coordinates in ``(row, col)`` order.
-    np.ndarray, shape [K]
-        Original bottom-up probability assigned to each candidate pixel.
+    - no minimum-distance constraint;
+    - no inhibition of return;
+    - no spatial diversity penalty;
+    - repeated candidates are allowed;
+    - sampling uses ``torch.multinomial``, as in the original simulator.
+
+    ``first_candidate_rc`` can be the sample already produced by
+    :func:`run_attention`. Reusing it guarantees that ``num_candidates=1``
+    executes exactly the original bottom-up sample.
     """
-    probs = np.asarray(probability_map, dtype=np.float64)
-    if probs.ndim != 2:
-        raise ValueError(f"probability_map must be 2-D, got {probs.shape}")
-
-    H, W = probs.shape
-    valid = np.isfinite(probs) & (probs >= 0)
-    if object_mask is not None:
-        mask = np.asarray(object_mask)
-        if mask.shape != (H, W):
-            mask = cv2.resize(
-                (mask > 0).astype(np.uint8),
-                (W, H),
-                interpolation=cv2.INTER_NEAREST,
-            )
-        valid &= mask > 0
-
-    flat_probs = np.where(valid, probs, 0.0).reshape(-1)
-    if flat_probs.sum() <= 0:
-        raise ValueError("No valid probability mass for candidate sampling")
-    flat_probs = flat_probs / flat_probs.sum()
-
-    rng = np.random.default_rng() if rng is None else rng
-    requested = max(1, int(num_candidates))
-    min_distance_px = max(0.0, float(min_distance_px))
-
-    available = flat_probs.copy()
-    accepted = []
-    accepted_probs = []
-
-    for _ in range(requested):
-        total = float(available.sum())
-        if total <= 0:
-            break
-        idx = int(rng.choice(available.size, p=available / total))
-        row, col = np.unravel_index(idx, (H, W))
-        accepted.append((int(row), int(col)))
-        accepted_probs.append(float(probs[row, col]))
-
-        # Remove the selected location and a circular exclusion region.
-        yy, xx = np.ogrid[:H, :W]
-        if min_distance_px > 0:
-            exclusion = (
-                (yy - row) ** 2 + (xx - col) ** 2
-                < min_distance_px ** 2
-            )
-            available[exclusion.reshape(-1)] = 0.0
-        else:
-            available[idx] = 0.0
-
-    if not accepted:
-        idx = int(np.argmax(flat_probs))
-        row, col = np.unravel_index(idx, (H, W))
-        accepted = [(int(row), int(col))]
-        accepted_probs = [float(probs[row, col])]
-
-    return (
-        np.asarray(accepted, dtype=np.int32),
-        np.asarray(accepted_probs, dtype=np.float32),
+    probs = torch.as_tensor(
+        probability_map,
+        dtype=torch.float32,
+        device=device,
     )
+    if probs.ndim != 2:
+        raise ValueError(
+            f"probability_map must have shape [H,W], got {tuple(probs.shape)}"
+        )
+
+    H, W = int(probs.shape[0]), int(probs.shape[1])
+    probs_flat = probs.flatten()
+
+    valid_idx = None
+    valid_weights = None
+    if object_mask is not None:
+        mask = torch.as_tensor(object_mask, device=probs.device) > 0
+        if mask.ndim != 2:
+            raise ValueError(
+                f"object_mask must have shape [H,W], got {tuple(mask.shape)}"
+            )
+        if mask.shape != (H, W):
+            mask = F.interpolate(
+                mask.float()[None, None],
+                size=(H, W),
+                mode="nearest",
+            ).squeeze(0).squeeze(0) > 0.5
+
+        valid_idx = torch.nonzero(mask.flatten(), as_tuple=False).squeeze(1)
+        if valid_idx.numel() == 0:
+            raise ValueError("object_mask contains no valid pixels")
+
+        valid_weights = probs_flat[valid_idx]
+        if torch.sum(valid_weights) <= 0:
+            raise ValueError("Masked region has zero probability mass")
+    else:
+        if torch.sum(probs_flat) <= 0:
+            raise ValueError("Probability map has zero probability mass")
+
+    def sample_one():
+        if valid_idx is None:
+            idx = int(torch.multinomial(probs_flat, 1).item())
+        else:
+            local_idx = int(torch.multinomial(valid_weights, 1).item())
+            idx = int(valid_idx[local_idx].item())
+        row, col = np.unravel_index(idx, (H, W))
+        return int(row), int(col)
+
+    requested = max(1, int(num_candidates))
+    candidates = []
+
+    if first_candidate_rc is not None:
+        if len(first_candidate_rc) != 2:
+            raise ValueError("first_candidate_rc must contain (row, col)")
+        candidates.append(
+            (int(first_candidate_rc[0]), int(first_candidate_rc[1]))
+        )
+
+    while len(candidates) < requested:
+        candidates.append(sample_one())
+
+    candidates = np.asarray(candidates[:requested], dtype=np.int32)
+    probs_np = np.asarray(probability_map, dtype=np.float32)
+    candidate_probabilities = np.asarray(
+        [probs_np[row, col] for row, col in candidates],
+        dtype=np.float32,
+    )
+
+    return candidates, candidate_probabilities
 
 
 def run_hierarchical_attention(
@@ -594,21 +591,18 @@ def run_hierarchical_attention(
     object_mask,
     current_observation,
     apcltt_scorer,
-    num_candidates=8,
-    min_candidate_distance_px=8.0,
-    alpha=4.0,
-    top_down_normalisation="zscore",
-    rng=None,
+    num_candidates=10,
 ):
-    """Generate bottom-up candidates and select one with the AP-CLTT scorer."""
-    from attention.apcltt import (
-        normalise_candidate_values,
-        softmax_candidate_values,
-    )
+    """Original bottom-up attention followed by AP-CLTT semantic selection.
 
+    The bottom-up saliency computation and the first stochastic draw are
+    exactly those of :func:`run_attention`. We then draw K-1 additional
+    candidates from the same distribution and select the candidate with the
+    lowest predicted future semantic entropy.
+    """
     (
         saliency_map,
-        _,
+        first_candidate_rc,
         probability_map,
         saliency_raw,
         probability_raw,
@@ -626,73 +620,63 @@ def run_hierarchical_attention(
         probability_raw,
         num_candidates=num_candidates,
         object_mask=object_mask,
-        min_distance_px=min_candidate_distance_px,
-        rng=rng,
+        device=device,
+        first_candidate_rc=first_candidate_rc,
     )
 
     H, W = int(resolution[0]), int(resolution[1])
-    centre_x = 0.5 * (W - 1)
-    centre_y = 0.5 * (H - 1)
+
+    # IMPORTANT: exact action convention used by saccades_dxdy.dat and the
+    # AP-CLTT dataloader. Pixel coordinates are y-down; model dy is y-up.
+    cx = W // 2
+    cy = H // 2
     candidate_actions_px = np.column_stack(
         [
-            candidates_rc[:, 1].astype(np.float32) - centre_x,
-            candidates_rc[:, 0].astype(np.float32) - centre_y,
+            candidates_rc[:, 1].astype(np.float32) - float(cx),
+            float(cy) - candidates_rc[:, 0].astype(np.float32),
         ]
     ).astype(np.float32)
 
-    candidate_targets_xy_px = np.column_stack(
-        [
-            candidates_rc[:, 1].astype(np.float32),
-            candidates_rc[:, 0].astype(np.float32),
-        ]
-    )
     score_result = apcltt_scorer.score_candidates(
         current_observation,
         candidate_actions_px,
-        candidate_targets_xy_px=candidate_targets_xy_px,
-    )
-    utility = np.asarray(score_result.utility, dtype=np.float64)
-    utility_normalised = normalise_candidate_values(
-        utility,
-        method=top_down_normalisation,
-    )
-    top_down_probabilities = softmax_candidate_values(
-        utility_normalised,
-        alpha=float(alpha),
     )
 
-    rng = np.random.default_rng() if rng is None else rng
-    selected_index = int(
-        rng.choice(len(candidates_rc), p=top_down_probabilities)
+    future_entropy = np.asarray(
+        score_result.future_entropy,
+        dtype=np.float64,
     )
+    if future_entropy.ndim != 1 or len(future_entropy) != len(candidates_rc):
+        raise RuntimeError(
+            "AP-CLTT scorer returned an invalid future-entropy vector"
+        )
+
+    # The only top-down rule: choose the predicted future state with minimum
+    # semantic entropy. No alpha, z-score, softmax, distance bonus, or other
+    # policy term is applied.
+    selected_index = int(np.argmin(future_entropy))
     selected_coords = tuple(
         int(v) for v in candidates_rc[selected_index]
     )
 
     decision = {
-        "mode": "top_down_apcltt",
-        "score_mode": score_result.score_mode,
+        "mode": "ap_semantic_entropy",
         "candidate_coords_rc": candidates_rc,
         "candidate_actions_px": candidate_actions_px,
-        "candidate_targets_xy_px": candidate_targets_xy_px,
-        "model_actions": score_result.model_actions,
         "bottom_up_candidate_probabilities": candidate_bu_probabilities,
         "current_entropy": float(score_result.current_entropy),
-        "predicted_cosine_similarity": score_result.predicted_cosine_similarity,
-        "predicted_latent_change": score_result.predicted_latent_change,
-        "cumulative_current_entropy": score_result.cumulative_current_entropy,
-        "cumulative_future_entropy": score_result.cumulative_future_entropy,
-        "cumulative_information_gain": score_result.cumulative_information_gain,
-        "cumulative_current_probabilities": (
-            score_result.cumulative_current_probabilities
+        "future_entropy": np.asarray(
+            score_result.future_entropy,
+            dtype=np.float32,
         ),
-        "cumulative_future_probabilities": (
-            score_result.cumulative_future_probabilities
+        "information_gain": np.asarray(
+            score_result.information_gain,
+            dtype=np.float32,
         ),
-        "observed_latent_count": int(score_result.observed_latent_count),
-        "utility": utility.astype(np.float32),
-        "normalised_utility": utility_normalised.astype(np.float32),
-        "top_down_probabilities": top_down_probabilities.astype(np.float32),
+        "future_probabilities": np.asarray(
+            score_result.future_probabilities,
+            dtype=np.float32,
+        ),
         "selected_index": selected_index,
     }
 
@@ -715,7 +699,7 @@ def make_hierarchical_attention_debug_panel(
     peak_y,
     decision,
 ):
-    """Attention debug panel with all bottom-up candidates and TD utilities."""
+    """Original attention panel with all candidate locations overlaid."""
     panel = make_attention_debug_panel(
         raw_frame_u8,
         saliency_map_f32,
@@ -726,8 +710,7 @@ def make_hierarchical_attention_debug_panel(
     )
 
     candidates = np.asarray(decision.get("candidate_coords_rc", []))
-    utilities = np.asarray(decision.get("utility", []))
-    td_probs = np.asarray(decision.get("top_down_probabilities", []))
+    entropy = np.asarray(decision.get("future_entropy", []))
     selected = int(decision.get("selected_index", -1))
 
     if candidates.ndim != 2 or candidates.shape[1] != 2:
@@ -745,12 +728,12 @@ def make_hierarchical_attention_debug_panel(
                 (x_offset + int(col), int(row)),
                 radius,
                 color,
-                1 if not is_selected else 2,
+                2 if is_selected else 1,
             )
             if tile_idx == 2:
                 label = str(idx)
-                if idx < len(utilities) and idx < len(td_probs):
-                    label = f"{idx}:{utilities[idx]:.2f}/{td_probs[idx]:.2f}"
+                if idx < len(entropy):
+                    label = f"{idx}:H={entropy[idx]:.2f}"
                 cv2.putText(
                     panel,
                     label,
@@ -762,3 +745,4 @@ def make_hierarchical_attention_debug_panel(
                     cv2.LINE_AA,
                 )
     return panel
+

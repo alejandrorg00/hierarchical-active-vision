@@ -682,7 +682,7 @@ def look_at(obj, target=(0.0, 0.0, 0.0)):
 def configure_simple_render(
     scene,
     resolution=128,
-    samples=1,
+    samples=256,
     use_gpu=True,
     gpu_index=0,
     background_color=(0.5, 0.5, 0.5, 1.0),
