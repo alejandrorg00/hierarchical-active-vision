@@ -1551,7 +1551,7 @@ def render_camera_motion_sequence(
 
     events_path = None
     if save_events and global_events is not None:
-        events_path = dirs["events_vis"] / "events.dat"
+        events_path = dirs["event_vis"] / "events.dat"
         global_events.write(
             str(events_path),
             width=resolution,
