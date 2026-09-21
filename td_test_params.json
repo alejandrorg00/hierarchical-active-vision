@@ -123,6 +123,6 @@
     "attention_num_candidates": 10,
     "apcltt_device": "cuda",
     "apcltt_checkpoint_template": "experiment_1/events_simclr_AP_seed{seed}/models/epoch_100.pt",
-    "cy_checkpoint_template": "experiment_4/decoders/events_simclr_AP_seed{seed}_Cy_target_projection.pt"
+    "cy_checkpoint_template": "experiment_4/decoders/events_simclr_AP_seed{seed}_Cy_target_projection_mlp.pt"
   }
 }

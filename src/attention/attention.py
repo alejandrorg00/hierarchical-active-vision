@@ -240,7 +240,16 @@ def _standardize_window_to_4d(window, device):
     raise ValueError(f"Unexpected window shape: {tuple(window.shape)}")
 
 
-def run_attention(window, net, device, resolution, num_pyr, beta: float = 0.0, object_mask=None):
+def run_attention(
+    window,
+    net,
+    device,
+    resolution,
+    num_pyr,
+    beta: float = 0.0,
+    object_mask=None,
+    generator=None,
+):
     """
     Builds a pyramid with num_pyr channels:
       channel k corresponds to downscale by factor (k+1), then upsample back to (H,W).
@@ -344,10 +353,18 @@ def run_attention(window, net, device, resolution, num_pyr, beta: float = 0.0, o
         if torch.sum(valid_weights) <= 0:
             raise ValueError("Masked region has zero probability mass")
 
-        sampled_local = torch.multinomial(valid_weights, 1).item()
+        sampled_local = torch.multinomial(
+            valid_weights,
+            1,
+            generator=generator,
+        ).item()
         idx = valid_idx[sampled_local].item()
     else:
-        idx = torch.multinomial(probs_full, 1).item()
+        idx = torch.multinomial(
+            probs_full,
+            1,
+            generator=generator,
+        ).item()
 
     salmax_coords = np.unravel_index(idx, (H, W))
 
@@ -495,6 +512,7 @@ def sample_attention_candidates(
     object_mask=None,
     device=None,
     first_candidate_rc=None,
+    generator=None,
 ):
     """Draw K candidates from the original bottom-up fixation distribution.
 
@@ -551,9 +569,21 @@ def sample_attention_candidates(
 
     def sample_one():
         if valid_idx is None:
-            idx = int(torch.multinomial(probs_flat, 1).item())
+            idx = int(
+                torch.multinomial(
+                    probs_flat,
+                    1,
+                    generator=generator,
+                ).item()
+            )
         else:
-            local_idx = int(torch.multinomial(valid_weights, 1).item())
+            local_idx = int(
+                torch.multinomial(
+                    valid_weights,
+                    1,
+                    generator=generator,
+                ).item()
+            )
             idx = int(valid_idx[local_idx].item())
         row, col = np.unravel_index(idx, (H, W))
         return int(row), int(col)
@@ -592,13 +622,28 @@ def run_hierarchical_attention(
     current_observation,
     apcltt_scorer,
     num_candidates=10,
+    generator=None,
+    candidate_generator=None,
 ):
-    """Original bottom-up attention followed by AP-CLTT semantic selection.
+    """Bottom-up proposals followed by AP-CLTT top-down selection.
 
-    The bottom-up saliency computation and the first stochastic draw are
-    exactly those of :func:`run_attention`. We then draw K-1 additional
-    candidates from the same distribution and select the candidate with the
-    lowest predicted future semantic entropy.
+    The bottom-up computation and stochastic candidate sampling are unchanged
+    from :func:`run_attention`. The scorer determines the semantic meaning of
+    ``future_entropy``:
+
+    - the legacy single-model scorer evaluates the predicted next view alone;
+    - the revised ensemble scorer evaluates the entropy of the hypothetical
+      *accumulated* class belief after adding that predicted next-view evidence
+      to the history of real observations.
+
+    In either case, the action rule remains deliberately simple and
+    deterministic: select ``argmin(future_entropy)``. No alpha, z-score,
+    distance term, inhibition-of-return term, or extra policy softmax is used.
+
+    ``generator`` drives the original bottom-up draw.
+    ``candidate_generator`` drives only the additional K-1 TD proposals.
+    Keeping them separate ensures that drawing extra TD proposals does not
+    perturb the future sequence of original bottom-up random draws.
     """
     (
         saliency_map,
@@ -614,6 +659,7 @@ def run_hierarchical_attention(
         num_pyr,
         beta,
         object_mask=object_mask,
+        generator=generator,
     )
 
     candidates_rc, candidate_bu_probabilities = sample_attention_candidates(
@@ -622,6 +668,11 @@ def run_hierarchical_attention(
         object_mask=object_mask,
         device=device,
         first_candidate_rc=first_candidate_rc,
+        generator=(
+            candidate_generator
+            if candidate_generator is not None
+            else generator
+        ),
     )
 
     H, W = int(resolution[0]), int(resolution[1])
@@ -651,20 +702,30 @@ def run_hierarchical_attention(
             "AP-CLTT scorer returned an invalid future-entropy vector"
         )
 
-    # The only top-down rule: choose the predicted future state with minimum
-    # semantic entropy. No alpha, z-score, softmax, distance bonus, or other
-    # policy term is applied.
+    # The only top-down action rule: choose the candidate whose hypothetical
+    # future semantic belief has minimum entropy. Because the current entropy
+    # is identical for all K candidates, this is exactly the same ranking as
+    # maximising H_t - H_(t+1,k); information_gain is therefore diagnostic.
     selected_index = int(np.argmin(future_entropy))
     selected_coords = tuple(
         int(v) for v in candidates_rc[selected_index]
     )
 
+    is_ensemble = hasattr(score_result, "observed_foveations")
     decision = {
-        "mode": "ap_semantic_entropy",
+        "mode": (
+            "ap_ensemble_accumulated_entropy"
+            if is_ensemble
+            else "ap_semantic_entropy"
+        ),
         "candidate_coords_rc": candidates_rc,
         "candidate_actions_px": candidate_actions_px,
         "bottom_up_candidate_probabilities": candidate_bu_probabilities,
         "current_entropy": float(score_result.current_entropy),
+        "current_probabilities": np.asarray(
+            score_result.current_probabilities,
+            dtype=np.float32,
+        ),
         "future_entropy": np.asarray(
             score_result.future_entropy,
             dtype=np.float32,
@@ -679,6 +740,34 @@ def run_hierarchical_attention(
         ),
         "selected_index": selected_index,
     }
+
+    # Extra diagnostics exposed only by the revised multi-seed controller.
+    # These are class-space quantities; seed-specific latent vectors are not
+    # written to the decision log because latent spaces are not aligned and the
+    # arrays would be unnecessarily large.
+    if is_ensemble:
+        decision.update(
+            {
+                "observed_foveations": int(
+                    score_result.observed_foveations
+                ),
+                "current_seed_probabilities": np.asarray(
+                    score_result.current_seed_probabilities,
+                    dtype=np.float32,
+                ),
+                "current_seed_disagreement": float(
+                    score_result.current_seed_disagreement
+                ),
+                "future_seed_probabilities": np.asarray(
+                    score_result.future_seed_probabilities,
+                    dtype=np.float32,
+                ),
+                "future_seed_disagreement": np.asarray(
+                    score_result.future_seed_disagreement,
+                    dtype=np.float32,
+                ),
+            }
+        )
 
     return (
         saliency_map,

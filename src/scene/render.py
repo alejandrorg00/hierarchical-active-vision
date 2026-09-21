@@ -466,9 +466,13 @@ def render_camera_motion_sequence(
     attention_num_candidates=10,
     apcltt_checkpoint=None,
     cy_checkpoint=None,
+    apcltt_checkpoints=None,
+    cy_checkpoints=None,
     apcltt_device=None,
     initial_fixation_mode="center",
     initial_fixation_xy_px=None,
+    shared_initial_rgb_dir=None,
+    shared_initial_mask_dir=None,
     fixation_time_s=0.1,
     saccade_time_s=0.05,
     fov_percent=0.1,
@@ -511,11 +515,24 @@ def render_camera_motion_sequence(
     ``save_events=True``, the complete DVS stream is also retained in
     ``EVENTS/events.dat``.
 
+    ``shared_initial_rgb_dir`` is an optional diagnostic/control hook. When
+    provided, frames from the complete first fixation (frame 0 through the
+    first attention-decision frame, inclusive) are read from that directory
+    instead of being rendered again. This allows BU and TD control runs to
+    receive exactly the same RGB input despite tiny non-bitwise-deterministic
+    differences between independent Cycles GPU renders. Normal dataset
+    generation leaves this as ``None`` and is therefore unchanged.
+
+    ``shared_initial_mask_dir`` is the analogous optional hook for the object
+    mask used at the first attention decision. It is intended to be supplied
+    together with ``shared_initial_rgb_dir`` in controlled BU-vs-TD checks.
+
     This backend intentionally exposes no open-loop/closed-loop switch.
     """
     from pathlib import Path
     import csv
     import json
+    import random
     import shutil
 
     import bpy
@@ -533,7 +550,10 @@ def render_camera_motion_sequence(
         run_attention,
         run_hierarchical_attention,
     )
-    from attention.apcltt import APCLTTTopDownScorer
+    from attention.apcltt import (
+        APCLTTEnsembleTopDownScorer,
+        APCLTTTopDownScorer,
+    )
     from attention.foveation import (
         event_crop_buffer,
         event_fov_buffer,
@@ -567,15 +587,60 @@ def render_camera_motion_sequence(
     attention_mode = str(attention_mode).lower()
     if attention_mode not in {"bottom_up", "top_down"}:
         raise ValueError("attention_mode must be 'bottom_up' or 'top_down'")
+
+    # Backward-compatible single-model mode uses ``apcltt_checkpoint`` and
+    # ``cy_checkpoint``. The revised controller uses the plural arguments and
+    # loads all model/decoder seeds simultaneously. Do not silently mix the
+    # two APIs because that would make the controller identity ambiguous.
+    use_apcltt_ensemble = False
+    apcltt_checkpoint_list = None
+    cy_checkpoint_list = None
+
     if attention_mode == "top_down":
-        if apcltt_checkpoint is None:
-            raise ValueError(
-                "attention_mode='top_down' requires apcltt_checkpoint"
-            )
-        if cy_checkpoint is None:
-            raise ValueError(
-                "attention_mode='top_down' requires cy_checkpoint"
-            )
+        ensemble_requested = (
+            apcltt_checkpoints is not None
+            or cy_checkpoints is not None
+        )
+
+        if ensemble_requested:
+            if apcltt_checkpoint is not None or cy_checkpoint is not None:
+                raise ValueError(
+                    "Use either singular AP/C_y checkpoint arguments or "
+                    "plural ensemble checkpoint arguments, not both."
+                )
+            if apcltt_checkpoints is None or cy_checkpoints is None:
+                raise ValueError(
+                    "Ensemble top-down attention requires both "
+                    "apcltt_checkpoints and cy_checkpoints."
+                )
+
+            apcltt_checkpoint_list = list(apcltt_checkpoints)
+            cy_checkpoint_list = list(cy_checkpoints)
+
+            if len(apcltt_checkpoint_list) < 1:
+                raise ValueError(
+                    "apcltt_checkpoints must contain at least one model"
+                )
+            if len(apcltt_checkpoint_list) != len(cy_checkpoint_list):
+                raise ValueError(
+                    "apcltt_checkpoints and cy_checkpoints must have the "
+                    "same length"
+                )
+
+            use_apcltt_ensemble = True
+
+        else:
+            if apcltt_checkpoint is None:
+                raise ValueError(
+                    "attention_mode='top_down' requires apcltt_checkpoint "
+                    "or apcltt_checkpoints"
+                )
+            if cy_checkpoint is None:
+                raise ValueError(
+                    "attention_mode='top_down' requires cy_checkpoint "
+                    "or cy_checkpoints"
+                )
+
         if not simulate_foveation:
             raise ValueError(
                 "Top-down AP-CLTT requires simulate_foveation=True because "
@@ -610,6 +675,52 @@ def render_camera_motion_sequence(
     for name, value in gif_fps_values.items():
         if float(value) <= 0:
             raise ValueError(f"{name} must be greater than zero.")
+
+    # ------------------------------------------------------------------
+    # Master simulation seed
+    # ------------------------------------------------------------------
+    # ``seed`` is the single reproducibility control for the complete online
+    # simulation. Components that own independent RNG streams receive this
+    # seed explicitly below; the global RNGs are also seeded as a safety net
+    # for legacy code paths that may still use module-level random functions.
+    seed = int(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    # ------------------------------------------------------------------
+    # Optional shared first-fixation inputs (diagnostic/control only)
+    # ------------------------------------------------------------------
+    shared_initial_rgb_dir = (
+        None
+        if shared_initial_rgb_dir is None
+        else Path(shared_initial_rgb_dir).expanduser().resolve()
+    )
+    shared_initial_mask_dir = (
+        None
+        if shared_initial_mask_dir is None
+        else Path(shared_initial_mask_dir).expanduser().resolve()
+    )
+
+    if shared_initial_rgb_dir is not None and not shared_initial_rgb_dir.is_dir():
+        raise FileNotFoundError(
+            "shared_initial_rgb_dir does not exist or is not a directory: "
+            f"{shared_initial_rgb_dir}"
+        )
+
+    if shared_initial_mask_dir is not None and not shared_initial_mask_dir.is_dir():
+        raise FileNotFoundError(
+            "shared_initial_mask_dir does not exist or is not a directory: "
+            f"{shared_initial_mask_dir}"
+        )
+
+    if shared_initial_mask_dir is not None and shared_initial_rgb_dir is None:
+        raise ValueError(
+            "shared_initial_mask_dir is only meaningful together with "
+            "shared_initial_rgb_dir."
+        )
 
     # ------------------------------------------------------------------
     # Output folders
@@ -672,9 +783,13 @@ def render_camera_motion_sequence(
         directory.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
-    # Initial-fixation RNG (API extension only)
+    # Component RNGs
     # ------------------------------------------------------------------
-    initial_fixation_rng = np.random.default_rng(int(seed))
+    # Initial-fixation sampling and probabilistic event foveation use their
+    # own NumPy generators. They are deterministic functions of the master
+    # simulation seed and therefore reproduce exactly across BU/TD runs.
+    initial_fixation_rng = np.random.default_rng(seed)
+    foveation_rng = np.random.default_rng(seed)
 
     # ------------------------------------------------------------------
     # Scene and camera motion
@@ -838,7 +953,10 @@ def render_camera_motion_sequence(
     # ------------------------------------------------------------------
     # DVS
     # ------------------------------------------------------------------
-    dvs = DvsSensor("Sensor")
+    dvs = DvsSensor(
+        "Sensor",
+        seed=seed,
+    )
     dvs.set_shape(resolution, resolution)
     dvs.set_dvs_sensor(
         th_pos=float(dvs_th_pos),
@@ -868,6 +986,16 @@ def render_camera_motion_sequence(
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
+
+    # Keep the original BU draw on an RNG stream that is independent of the
+    # additional K-1 top-down candidate draws. This guarantees that TD
+    # proposal generation cannot advance the future sequence of original BU
+    # samples merely because it draws extra candidates.
+    attention_generator = torch.Generator(device=device)
+    attention_generator.manual_seed(seed)
+
+    attention_candidate_generator = torch.Generator(device=device)
+    attention_candidate_generator.manual_seed(seed + 1)
 
     attention_params = {
         "size_krn": int(attention_size_krn),
@@ -899,11 +1027,19 @@ def render_camera_motion_sequence(
     apcltt_scorer = None
     if attention_mode == "top_down":
         scorer_device = apcltt_device if apcltt_device is not None else device
-        apcltt_scorer = APCLTTTopDownScorer.from_checkpoint(
-            apcltt_checkpoint,
-            cy_checkpoint_path=cy_checkpoint,
-            device=scorer_device,
-        )
+
+        if use_apcltt_ensemble:
+            apcltt_scorer = APCLTTEnsembleTopDownScorer.from_checkpoints(
+                checkpoint_paths=apcltt_checkpoint_list,
+                cy_checkpoint_paths=cy_checkpoint_list,
+                device=scorer_device,
+            )
+        else:
+            apcltt_scorer = APCLTTTopDownScorer.from_checkpoint(
+                apcltt_checkpoint,
+                cy_checkpoint_path=cy_checkpoint,
+                device=scorer_device,
+            )
 
     attention_window = torch.zeros(
         (1, resolution, resolution),
@@ -917,6 +1053,39 @@ def render_camera_motion_sequence(
     dt_s = 1.0 / float(fps)
     dt_us = int(round(dt_s * 1e6))
     fixation_us = int(round(float(fixation_time_s) * 1e6))
+
+    # Frame 0 initialises the DVS reference image. The first fixation then
+    # accumulates ``fixation_us`` over subsequent frames. Therefore the first
+    # attention decision occurs at this inclusive frame index.
+    shared_initial_last_frame = int(
+        np.ceil(float(fixation_us) / float(dt_us))
+    )
+
+    if shared_initial_rgb_dir is not None:
+        missing_shared_frames = [
+            shared_initial_rgb_dir / f"frame_{i:05d}.png"
+            for i in range(shared_initial_last_frame + 1)
+            if not (shared_initial_rgb_dir / f"frame_{i:05d}.png").is_file()
+        ]
+        if missing_shared_frames:
+            preview = "\n".join(str(path) for path in missing_shared_frames[:10])
+            raise FileNotFoundError(
+                "shared_initial_rgb_dir is missing first-fixation frame(s). "
+                f"Expected frame_00000.png through "
+                f"frame_{shared_initial_last_frame:05d}.png. "
+                f"First missing path(s):\n{preview}"
+            )
+
+    if shared_initial_mask_dir is not None:
+        first_mask_path = (
+            shared_initial_mask_dir
+            / f"mask_{shared_initial_last_frame:05d}.png"
+        )
+        if not first_mask_path.is_file():
+            raise FileNotFoundError(
+                "shared_initial_mask_dir does not contain the first-decision "
+                f"mask: {first_mask_path}"
+            )
 
     scene.frame_start = 0
     scene.frame_end = num_frames - 1
@@ -1002,17 +1171,47 @@ def render_camera_motion_sequence(
             else dirs["tmp"] / "current.png"
         )
 
-        scene.render.filepath = str(render_path)
-        bpy.ops.render.render(write_still=True)
-
-        frame_bgr = cv2.imread(
-            str(render_path),
-            cv2.IMREAD_COLOR,
+        use_shared_initial_rgb = (
+            shared_initial_rgb_dir is not None
+            and frame_index <= shared_initial_last_frame
         )
-        if frame_bgr is None:
-            raise RuntimeError(
-                f"Could not read rendered frame: {render_path}"
+
+        if use_shared_initial_rgb:
+            shared_frame_path = (
+                shared_initial_rgb_dir
+                / f"frame_{frame_index:05d}.png"
             )
+
+            frame_bgr = cv2.imread(
+                str(shared_frame_path),
+                cv2.IMREAD_COLOR,
+            )
+            if frame_bgr is None:
+                raise RuntimeError(
+                    "Could not read shared initial RGB frame: "
+                    f"{shared_frame_path}"
+                )
+
+            # Preserve the diagnostic TD output layout while keeping the
+            # exact same PNG bytes as the source BU first fixation.
+            if save_rgb_frames:
+                if shared_frame_path.resolve() != frame_path.resolve():
+                    shutil.copy2(
+                        shared_frame_path,
+                        frame_path,
+                    )
+        else:
+            scene.render.filepath = str(render_path)
+            bpy.ops.render.render(write_still=True)
+
+            frame_bgr = cv2.imread(
+                str(render_path),
+                cv2.IMREAD_COLOR,
+            )
+            if frame_bgr is None:
+                raise RuntimeError(
+                    f"Could not read rendered frame: {render_path}"
+                )
 
         if show_windows:
             cv2.imshow("RGB render", frame_bgr)
@@ -1093,6 +1292,7 @@ def render_camera_motion_sequence(
                             resolution,
                             resolution,
                             ts_default_us=timestamp_us,
+                            rng=foveation_rng,
                             mode="resample_unique",
                         )
 
@@ -1103,16 +1303,42 @@ def render_camera_motion_sequence(
                         dirs["masks"]
                         / f"mask_{frame_index:05d}.png"
                     )
-                    object_mask = (
-                        blender_scene.render_object_mask_current_view(
-                            scene,
-                            mask_path,
+                    use_shared_first_mask = (
+                        shared_initial_mask_dir is not None
+                        and frame_index == shared_initial_last_frame
+                    )
+
+                    if use_shared_first_mask:
+                        shared_mask_path = (
+                            shared_initial_mask_dir
+                            / f"mask_{frame_index:05d}.png"
                         )
-                    )
-                    cv2.imwrite(
-                        str(mask_path),
-                        object_mask.astype(np.uint8) * 255,
-                    )
+                        shared_mask_u8 = cv2.imread(
+                            str(shared_mask_path),
+                            cv2.IMREAD_GRAYSCALE,
+                        )
+                        if shared_mask_u8 is None:
+                            raise RuntimeError(
+                                "Could not read shared initial object mask: "
+                                f"{shared_mask_path}"
+                            )
+                        object_mask = (shared_mask_u8 > 0).astype(np.uint8)
+                        if shared_mask_path.resolve() != mask_path.resolve():
+                            shutil.copy2(
+                                shared_mask_path,
+                                mask_path,
+                            )
+                    else:
+                        object_mask = (
+                            blender_scene.render_object_mask_current_view(
+                                scene,
+                                mask_path,
+                            )
+                        )
+                        cv2.imwrite(
+                            str(mask_path),
+                            object_mask.astype(np.uint8) * 255,
+                        )
 
                     if attention_mode == "top_down":
                         current_event_observation = (
@@ -1140,6 +1366,8 @@ def render_camera_motion_sequence(
                             current_event_observation,
                             apcltt_scorer,
                             num_candidates=int(attention_num_candidates),
+                            generator=attention_generator,
+                            candidate_generator=attention_candidate_generator,
                         )
                     else:
                         (
@@ -1156,6 +1384,7 @@ def render_camera_motion_sequence(
                             int(attention_num_pyr),
                             float(attention_beta),
                             object_mask=object_mask,
+                            generator=attention_generator,
                         )
 
                     attention_x = int(salmax_coords[1])
@@ -1475,6 +1704,23 @@ def render_camera_motion_sequence(
                             ]
                         )
                     ),
+                    "top_down_observed_foveations": (
+                        None if attention_decision is None
+                        else attention_decision.get("observed_foveations")
+                    ),
+                    "top_down_selected_seed_disagreement": (
+                        None
+                        if (
+                            attention_decision is None
+                            or "future_seed_disagreement"
+                            not in attention_decision
+                        )
+                        else float(
+                            attention_decision[
+                                "future_seed_disagreement"
+                            ][attention_decision["selected_index"]]
+                        )
+                    ),
                     **motion_info,
                 }
             )
@@ -1596,6 +1842,21 @@ def render_camera_motion_sequence(
         ),
         "initial_fixated_view_png": (
             str(fixated_rgb_path) if save_initial_fixation else None
+        ),
+        "shared_initial_rgb_dir": (
+            str(shared_initial_rgb_dir)
+            if shared_initial_rgb_dir is not None
+            else None
+        ),
+        "shared_initial_mask_dir": (
+            str(shared_initial_mask_dir)
+            if shared_initial_mask_dir is not None
+            else None
+        ),
+        "shared_initial_last_frame": (
+            int(shared_initial_last_frame)
+            if shared_initial_rgb_dir is not None
+            else None
         ),
 
         # Main sequence GIFs

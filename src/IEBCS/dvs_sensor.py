@@ -55,13 +55,23 @@ class DvsSensor:
     # time_px      = np.zeros(shape, dtype=np.uint64)     # Time t at the pixel (us)
     # tau_p        = np.zeros(shape, dtype=np.double)     # Time constant of each pixel (us)
 
-    def __init__(self, name):
-        """ 
-            Init the sensor by creating the Blender Camera
-            Args:
-                name: string to identify the sensor
+    def __init__(self, name, seed=None):
+        """
+        Initialise the DVS sensor.
+
+        Parameters
+        ----------
+        name : str
+            String identifying the sensor.
+        seed : int or None
+            Seed for every stochastic component of this DVS instance.
+            ``None`` preserves the historical non-deterministic behaviour for
+            callers that do not provide a seed. The active-vision renderer
+            passes its master simulation seed explicitly.
         """
         self.name = name
+        self.seed = None if seed is None else int(seed)
+        self._rng = np.random.default_rng(self.seed)
 
     def set_shape(self, x, y):
         """ 
@@ -116,11 +126,14 @@ class DvsSensor:
         self.noise_model = NOISE_FREQ
         # self.bgn_pos_next = np.array(np.random.randint(0, self.m_bgn_pos_per, self.shape), dtype=np.uint64)
         # self.bgn_neg_next = np.array(np.random.randint(0, self.m_bgn_neg_per, self.shape), dtype=np.uint64)
-        rng = np.random.default_rng()
-        high_p = int(self.m_bgn_pos_per)  # puede ser > 2^31-1
+        high_p = int(self.m_bgn_pos_per)  # may be > 2^31-1
         high_n = int(self.m_bgn_neg_per)
-        self.bgn_pos_next = rng.integers(0, high_p, size=self.shape, dtype=np.uint64)
-        self.bgn_neg_next = rng.integers(0, high_n, size=self.shape, dtype=np.uint64)
+        self.bgn_pos_next = self._rng.integers(
+            0, high_p, size=self.shape, dtype=np.uint64
+        )
+        self.bgn_neg_next = self._rng.integers(
+            0, high_n, size=self.shape, dtype=np.uint64
+        )
 
     def init_bgn_hist(self, filename_noise_pos, filename_noise_neg):
         """     
@@ -150,8 +163,8 @@ class DvsSensor:
         self.bgn_neg_next = np.zeros((self.shape[0], self.shape[1]), dtype=np.uint64)
 
         # Pick two spectra for each pixel (one for ON and one for OFF events)
-        id_n = np.random.uniform(0, noise_neg.shape[0], size=(self.shape[0] * self.shape[1])).astype(int)
-        id_p = np.random.uniform(0, noise_pos.shape[0], size=(self.shape[0] * self.shape[1])).astype(int)
+        id_n = self._rng.uniform(0, noise_neg.shape[0], size=(self.shape[0] * self.shape[1])).astype(int)
+        id_p = self._rng.uniform(0, noise_pos.shape[0], size=(self.shape[0] * self.shape[1])).astype(int)
         self.bgn_hist_pos = noise_pos[id_p, :]
         self.bgn_hist_neg = noise_neg[id_n, :]
 
@@ -176,17 +189,17 @@ class DvsSensor:
         # Draw the next noise event time for each pixel
         for x in tqdm(range(0, self.shape[0], 1), desc="Noise Init"):
             for y in range(0, self.shape[1], 1):
-                self.bgn_pos_next[x, y] = np.uint64(self.get_next_noise(x, y, 1) * np.random.uniform(0, 1))
-                self.bgn_neg_next[x, y] = np.uint64(self.get_next_noise(x, y, 0) * np.random.uniform(0, 1))
+                self.bgn_pos_next[x, y] = np.uint64(self.get_next_noise(x, y, 1) * self._rng.uniform(0, 1))
+                self.bgn_neg_next[x, y] = np.uint64(self.get_next_noise(x, y, 0) * self._rng.uniform(0, 1))
 
     def init_thresholds(self):
         """ 
             Initialise the thresholds of the comparators
             The positive and negative threshold share the same noise, which can be changed if necessary
         """
-        self.cur_th_pos = np.clip(np.array(np.random.normal(self.m_th_pos, self.m_th_noise, self.shape),
+        self.cur_th_pos = np.clip(np.array(self._rng.normal(self.m_th_pos, self.m_th_noise, self.shape),
                                            dtype=np.double), 0, 1000)
-        self.cur_th_neg = np.clip(np.array(np.random.normal(self.m_th_neg, self.m_th_noise, self.shape),
+        self.cur_th_neg = np.clip(np.array(self._rng.normal(self.m_th_neg, self.m_th_noise, self.shape),
                                            dtype=np.double), -1000, 0)
 
     def init_image(self, img):
@@ -277,7 +290,7 @@ class DvsSensor:
             Returns:
                 the delay of the next noise event in us
         """
-        val = np.random.uniform(0, 1)
+        val = self._rng.uniform(0, 1)
         pos = y * self.shape[0] + x
         if pol == 1:
             ind = np.where(self.bgn_hist_pos[pos, :] >= val)
@@ -302,7 +315,7 @@ class DvsSensor:
                 np.array of the latencies in us
         """
         return np.uint64((last_v + cur_th - cur_v) / (img_l - cur_v) * (time_end - time_px) + \
-               np.random.normal(self.m_latency, self.m_jitter, last_v.shape[0]))
+               self._rng.normal(self.m_latency, self.m_jitter, last_v.shape[0]))
 
     def get_latency_tau(self, cur_th, cur_v, img_l, tau_p):
         """ 
@@ -320,7 +333,7 @@ class DvsSensor:
         """
         amp = np.divide(cur_th - cur_v, img_l - cur_v)
         jit = np.sqrt(self.m_jitter ** 2 + np.power(self.m_th_noise * tau_p / (img_l - cur_v), 2))
-        t_ev = np.random.normal(self.m_latency - tau_p*np.log(1 - amp), jit)
+        t_ev = self._rng.normal(self.m_latency - tau_p*np.log(1 - amp), jit)
         return np.uint64(np.clip(t_ev, 0, 10000))
 
     def update(self, img, dt):
@@ -405,7 +418,7 @@ class DvsSensor:
                 pk.add_array(self.time_px[ind_pos] + t_event, ind_pos[0], ind_pos[1], 1)
                 # Update the threshold with noise
                 self.cur_th_pos[ind_pos] = np.clip(
-                    np.random.normal(self.m_th_pos, self.m_th_noise, len(ind_pos[0])), 
+                    self._rng.normal(self.m_th_pos, self.m_th_noise, len(ind_pos[0])), 
                     0, 
                     1000
                 )
@@ -434,7 +447,7 @@ class DvsSensor:
                 pk.add_array(self.time_px[ind_neg] + t_event, ind_neg[0], ind_neg[1], 0)
                 # Update the threshold with noise
                 self.cur_th_neg[ind_neg] = np.clip(
-                    np.random.normal(self.m_th_neg, self.m_th_noise, len(ind_neg[0])), 
+                    self._rng.normal(self.m_th_neg, self.m_th_noise, len(ind_neg[0])), 
                     -1000, 
                     0
                 )

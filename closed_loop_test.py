@@ -13,20 +13,26 @@ Each object:
 The controller:
     bottom-up distribution
         -> sample K candidates
-        -> AP-CLTT predicts candidate future target-space latents
-        -> C_y predicts semantic distributions
-        -> execute strict minimum predicted future entropy
+        -> AP-CLTT seeds 0/1/2 independently predict future target-space latents
+        -> matching MLP C_y decoders produce semantic evidence
+        -> each seed combines predicted evidence with accumulated REAL-observation history
+        -> probabilities are averaged across seeds
+        -> execute strict minimum hypothetical accumulated-belief entropy
+
+Important:
+    model seeds are a fixed ensemble configured in td_test_params.json.
+    --sim-seed controls only simulator / bottom-up candidate sampling RNG.
 
 Examples
 --------
-Default:
+Default mini run:
     python closed_loop_test.py
 
-Small inter-object, seed 1:
-    python closed_loop_test.py --split small --model-split inter_object --seed 1
+Small inter-object, simulation seed 1:
+    python closed_loop_test.py --split small --model-split inter_object --sim-seed 1
 
-Full retained test set, intra-object, seed 2:
-    python closed_loop_test.py --split test --model-split intra_object --seed 2
+Full retained test set, simulation seed 2:
+    python closed_loop_test.py --split test --model-split inter_object --sim-seed 2
 """
 
 from __future__ import annotations
@@ -117,11 +123,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--sim-seed",
         "--seed",
+        dest="sim_seed",
         type=int,
-        choices=(0, 1, 2),
         default=0,
-        help="Model seed and closed-loop simulation seed.",
+        help=(
+            "Simulator / bottom-up candidate sampling seed. "
+            "Model seeds are fixed by top_down_controller.model_seeds."
+        ),
     )
 
     parser.add_argument(
@@ -158,6 +168,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--show-windows",
         action="store_true",
         help="Show interactive OpenCV/EventDisplay windows.",
+    )
+
+    parser.add_argument(
+        "--object-id",
+        type=str,
+        default=None,
+        help=(
+            "Optional single object ID (e.g. obj_01613) for a quick "
+            "closed-loop check before running the whole split."
+        ),
+    )
+
+    parser.add_argument(
+        "--max-objects",
+        type=int,
+        default=None,
+        help=(
+            "Optional cap on the number of objects after split/object filtering."
+        ),
     )
 
     return parser.parse_args(argv)
@@ -219,9 +248,11 @@ def resolve_object_path(row: dict) -> Path:
 
 def resolve_models(
     model_split: str,
-    seed: int,
+    model_seeds: list[int],
     controller: dict,
-) -> tuple[Path, Path, Path]:
+) -> tuple[Path, list[Path], list[Path]]:
+    """Resolve one AP checkpoint and one matching MLP C_y per model seed."""
+
     models_dir = (
         REPO_ROOT
         / "apcltt"
@@ -229,31 +260,59 @@ def resolve_models(
         / model_split
     )
 
-    ap_rel = str(
+    ap_template = str(
         controller["apcltt_checkpoint_template"]
-    ).format(seed=seed)
+    )
 
-    cy_rel = str(
+    cy_template = str(
         controller["cy_checkpoint_template"]
-    ).format(seed=seed)
+    )
 
-    checkpoint_path = models_dir / ap_rel
-    cy_path = models_dir / cy_rel
+    checkpoint_paths = []
+    cy_paths = []
 
-    if not checkpoint_path.is_file():
-        raise FileNotFoundError(
-            f"AP-CLTT checkpoint not found:\n{checkpoint_path}"
+    for seed in model_seeds:
+        checkpoint_path = (
+            models_dir
+            / ap_template.format(seed=int(seed))
         )
 
-    if not cy_path.is_file():
-        raise FileNotFoundError(
-            f"C_y checkpoint not found:\n{cy_path}"
+        cy_path = (
+            models_dir
+            / cy_template.format(seed=int(seed))
+        )
+
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(
+                "AP-CLTT checkpoint not found "
+                f"for model seed {seed}:\n"
+                f"{checkpoint_path}"
+            )
+
+        if not cy_path.is_file():
+            raise FileNotFoundError(
+                "MLP C_y checkpoint not found "
+                f"for model seed {seed}:\n"
+                f"{cy_path}"
+            )
+
+        checkpoint_paths.append(
+            checkpoint_path.resolve()
+        )
+
+        cy_paths.append(
+            cy_path.resolve()
+        )
+
+    if len(checkpoint_paths) < 2:
+        raise ValueError(
+            "The ensemble controller requires at least two model seeds."
         )
 
     return (
         models_dir.resolve(),
-        checkpoint_path.resolve(),
-        cy_path.resolve(),
+        checkpoint_paths,
+        cy_paths,
     )
 
 
@@ -320,8 +379,8 @@ def simulation_kwargs(
     gpu: int,
     debug: bool,
     show_windows: bool,
-    checkpoint_path: Path,
-    cy_path: Path,
+    checkpoint_paths: list[Path],
+    cy_paths: list[Path],
 ) -> dict:
     render = config["render_parameters"]
     light = config["light_parameters"]
@@ -476,11 +535,11 @@ def simulation_kwargs(
                 ]
             ),
 
-        "apcltt_checkpoint":
-            checkpoint_path,
+        "apcltt_checkpoints":
+            list(checkpoint_paths),
 
-        "cy_checkpoint":
-            cy_path,
+        "cy_checkpoints":
+            list(cy_paths),
 
         "apcltt_device":
             resolve_device(
@@ -693,13 +752,26 @@ def main(
         config
     )
 
+    model_seeds = [
+        int(seed)
+        for seed in controller.get(
+            "model_seeds",
+            [0, 1, 2],
+        )
+    ]
+
+    if len(model_seeds) != len(set(model_seeds)):
+        raise ValueError(
+            "top_down_controller.model_seeds contains duplicates."
+        )
+
     (
         models_dir,
-        checkpoint_path,
-        cy_path,
+        checkpoint_paths,
+        cy_paths,
     ) = resolve_models(
         model_split=args.model_split,
-        seed=args.seed,
+        model_seeds=model_seeds,
         controller=controller,
     )
 
@@ -711,11 +783,47 @@ def main(
         args.split
     )
 
+    if args.object_id is not None:
+        requested_object = normalize_object_id(
+            args.object_id
+        )
+
+        objects = [
+            row
+            for row in objects
+            if row["object_id"] == requested_object
+        ]
+
+        if not objects:
+            raise ValueError(
+                f"Object {requested_object} is not available in "
+                f"split {args.split!r} with retained foveation-102 initialization."
+            )
+
+    if args.max_objects is not None:
+        if int(args.max_objects) < 1:
+            raise ValueError(
+                "--max-objects must be >= 1."
+            )
+
+        objects = objects[
+            : int(args.max_objects)
+        ]
+
     run_name = (
         f"{args.split}_"
         f"{args.model_split}_"
-        f"seed{args.seed}"
+        f"ensemble_"
+        f"simseed{args.sim_seed}"
     )
+
+    if args.object_id is not None:
+        run_name += (
+            "_"
+            + normalize_object_id(
+                args.object_id
+            )
+        )
 
     output_root = (
         Path(args.output_root)
@@ -744,8 +852,8 @@ def main(
         gpu=args.gpu,
         debug=args.debug,
         show_windows=args.show_windows,
-        checkpoint_path=checkpoint_path,
-        cy_path=cy_path,
+        checkpoint_paths=checkpoint_paths,
+        cy_paths=cy_paths,
     )
 
     n_foveations = int(
@@ -769,10 +877,17 @@ def main(
             "test objects without retained foveation-102 initialization",
         )
     print("Model split      :", args.model_split)
-    print("Seed             :", args.seed)
+    print("Model seeds      :", model_seeds)
+    print("Simulation seed  :", args.sim_seed)
     print("Models dir       :", models_dir)
-    print("AP checkpoint    :", checkpoint_path)
-    print("C_y checkpoint   :", cy_path)
+
+    for seed, ap_path, cy_path in zip(
+        model_seeds,
+        checkpoint_paths,
+        cy_paths,
+    ):
+        print(f"AP seed {seed:<2}       :", ap_path)
+        print(f"C_y seed {seed:<2}      :", cy_path)
     print(
         "TD candidates    :",
         controller[
@@ -802,8 +917,11 @@ def main(
         "model_split":
             args.model_split,
 
-        "seed":
-            int(args.seed),
+        "model_seeds":
+            list(model_seeds),
+
+        "simulation_seed":
+            int(args.sim_seed),
 
         "n_objects":
             len(objects),
@@ -830,11 +948,17 @@ def main(
         "models_dir":
             str(models_dir),
 
-        "apcltt_checkpoint":
-            str(checkpoint_path),
+        "apcltt_checkpoints":
+            [
+                str(path)
+                for path in checkpoint_paths
+            ],
 
-        "cy_checkpoint":
-            str(cy_path),
+        "cy_checkpoints":
+            [
+                str(path)
+                for path in cy_paths
+            ],
 
         "params":
             str(
@@ -932,7 +1056,7 @@ def main(
 
                 clean_output=True,
                 seed=int(
-                    args.seed
+                    args.sim_seed
                 ),
 
                 **common_kwargs,
@@ -965,8 +1089,14 @@ def main(
                 "model_split":
                     args.model_split,
 
-                "seed":
-                    int(args.seed),
+                "model_seeds":
+                    ",".join(
+                        str(seed)
+                        for seed in model_seeds
+                    ),
+
+                "simulation_seed":
+                    int(args.sim_seed),
 
                 "status":
                     status,
