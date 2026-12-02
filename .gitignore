@@ -14,5 +14,6 @@ apcltt/result_models/
 
 # Analysis checks
 analysis/out_checks/
+analysis/out_bu_td_apaa_cosine/
 
 
