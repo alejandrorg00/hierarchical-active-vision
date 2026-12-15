@@ -1,11 +1,4 @@
-"""Bottom-up and AP-CLTT top-down attention components."""
+"""Dense bottom-up and predictive top-down attention."""
+from .apcltt import APCLTTNoveltyScorer
 
-from .apcltt import (
-    APCLTTEnsembleTopDownScorer,
-    APCLTTTopDownScorer,
-)
-
-__all__ = [
-    "APCLTTTopDownScorer",
-    "APCLTTEnsembleTopDownScorer",
-]
+__all__ = ["APCLTTNoveltyScorer"]

@@ -462,17 +462,13 @@ def render_camera_motion_sequence(
     attention_stride=1,
     attention_out_ch=1,
     attention_beta=0.0005,
-    attention_mode="bottom_up",
-    attention_num_candidates=10,
-    apcltt_checkpoint=None,
-    cy_checkpoint=None,
+    attention_mode=None,
+    attention_alpha=0.0,
+    novelty_batch_size=1024,
     apcltt_checkpoints=None,
-    cy_checkpoints=None,
     apcltt_device=None,
     initial_fixation_mode="center",
     initial_fixation_xy_px=None,
-    shared_initial_rgb_dir=None,
-    shared_initial_mask_dir=None,
     fixation_time_s=0.1,
     saccade_time_s=0.05,
     fov_percent=0.1,
@@ -498,6 +494,7 @@ def render_camera_motion_sequence(
     show_windows=False,
     clean_output=True,
     seed=0,
+    attention_n_fixations=None,
 ):
     """Run the online active-vision simulation frame by frame.
 
@@ -515,17 +512,10 @@ def render_camera_motion_sequence(
     ``save_events=True``, the complete DVS stream is also retained in
     ``EVENTS/events.dat``.
 
-    ``shared_initial_rgb_dir`` is an optional diagnostic/control hook. When
-    provided, frames from the complete first fixation (frame 0 through the
-    first attention-decision frame, inclusive) are read from that directory
-    instead of being rendered again. This allows BU and TD control runs to
-    receive exactly the same RGB input despite tiny non-bitwise-deterministic
-    differences between independent Cycles GPU renders. Normal dataset
-    generation leaves this as ``None`` and is therefore unchanged.
-
-    ``shared_initial_mask_dir`` is the analogous optional hook for the object
-    mask used at the first attention decision. It is intended to be supplied
-    together with ``shared_initial_rgb_dir`` in controlled BU-vs-TD checks.
+    Single dense policy: masked softmax(beta * S + alpha * V).
+    Set alpha=0 for BU; positive alpha loads the AP-AA ensemble. Set beta=0
+    for pure predictive attention. attention_n_fixations records exact-budget
+    runs and the actual sensorimotor trajectory and attention maps.
 
     This backend intentionally exposes no open-loop/closed-loop switch.
     """
@@ -546,13 +536,10 @@ def render_camera_motion_sequence(
     from attention.attention import (
         initialise_attention,
         make_attention_debug_panel,
-        make_hierarchical_attention_debug_panel,
         run_attention,
-        run_hierarchical_attention,
     )
     from attention.apcltt import (
-        APCLTTEnsembleTopDownScorer,
-        APCLTTTopDownScorer,
+        APCLTTNoveltyScorer,
     )
     from attention.foveation import (
         event_crop_buffer,
@@ -584,74 +571,30 @@ def render_camera_motion_sequence(
             "simulate_foveation=True requires simulate_attention=True."
         )
 
-    attention_mode = str(attention_mode).lower()
-    if attention_mode not in {"bottom_up", "top_down"}:
-        raise ValueError("attention_mode must be 'bottom_up' or 'top_down'")
-
-    # Backward-compatible single-model mode uses ``apcltt_checkpoint`` and
-    # ``cy_checkpoint``. The revised controller uses the plural arguments and
-    # loads all model/decoder seeds simultaneously. Do not silently mix the
-    # two APIs because that would make the controller identity ambiguous.
-    use_apcltt_ensemble = False
-    apcltt_checkpoint_list = None
-    cy_checkpoint_list = None
-
-    if attention_mode == "top_down":
-        ensemble_requested = (
-            apcltt_checkpoints is not None
-            or cy_checkpoints is not None
-        )
-
-        if ensemble_requested:
-            if apcltt_checkpoint is not None or cy_checkpoint is not None:
-                raise ValueError(
-                    "Use either singular AP/C_y checkpoint arguments or "
-                    "plural ensemble checkpoint arguments, not both."
-                )
-            if apcltt_checkpoints is None or cy_checkpoints is None:
-                raise ValueError(
-                    "Ensemble top-down attention requires both "
-                    "apcltt_checkpoints and cy_checkpoints."
-                )
-
-            apcltt_checkpoint_list = list(apcltt_checkpoints)
-            cy_checkpoint_list = list(cy_checkpoints)
-
-            if len(apcltt_checkpoint_list) < 1:
-                raise ValueError(
-                    "apcltt_checkpoints must contain at least one model"
-                )
-            if len(apcltt_checkpoint_list) != len(cy_checkpoint_list):
-                raise ValueError(
-                    "apcltt_checkpoints and cy_checkpoints must have the "
-                    "same length"
-                )
-
-            use_apcltt_ensemble = True
-
-        else:
-            if apcltt_checkpoint is None:
-                raise ValueError(
-                    "attention_mode='top_down' requires apcltt_checkpoint "
-                    "or apcltt_checkpoints"
-                )
-            if cy_checkpoint is None:
-                raise ValueError(
-                    "attention_mode='top_down' requires cy_checkpoint "
-                    "or cy_checkpoints"
-                )
-
-        if not simulate_foveation:
-            raise ValueError(
-                "Top-down AP-CLTT requires simulate_foveation=True because "
-                "the bundled model was trained on event foveations."
-            )
-        if int(attention_num_candidates) < 1:
-            raise ValueError("attention_num_candidates must be at least 1")
+    if attention_mode not in (None, "bottom_up"):
+        raise ValueError("Use attention_beta and attention_alpha; old candidate/entropy modes are removed")
+    if not np.isfinite(attention_beta) or not np.isfinite(attention_alpha) or attention_beta < 0 or attention_alpha < 0:
+        raise ValueError("Attention gains must be finite and nonnegative")
+    if attention_alpha > 0 and (not simulate_foveation or not apcltt_checkpoints):
+        raise ValueError("Predictive attention requires event foveations and AP-AA checkpoints")
+    attention_mode = ("bottom_up" if attention_alpha == 0 else
+                      "top_down" if attention_beta == 0 else "bottom_up_top_down")
+    record_exploration = attention_n_fixations is not None
+    if record_exploration and (not simulate_foveation or int(attention_n_fixations) != attention_n_fixations or attention_n_fixations < 2):
+        raise ValueError("Exact-budget runs require foveations and at least two fixations")
 
     num_frames = int(num_frames)
     fps = int(fps)
     resolution = int(resolution)
+    if record_exploration:
+        if fps <= 0 or fixation_time_s <= 0 or saccade_time_s <= 0:
+            raise ValueError("Positive fps and durations required")
+        step_us = int(round(1e6/fps))
+        if step_us < 1:
+            raise ValueError("Invalid frame duration")
+        n_fix_frames = int(np.ceil(round(fixation_time_s*1e6)/step_us))
+        n_sac_frames = max(1,int(round(saccade_time_s*fps)))
+        num_frames = 1 + int(attention_n_fixations)*n_fix_frames + (int(attention_n_fixations)-1)*n_sac_frames
 
     if num_frames <= 0:
         raise ValueError("num_frames must be greater than zero.")
@@ -691,42 +634,7 @@ def render_camera_motion_sequence(
         torch.cuda.manual_seed_all(seed)
 
     # ------------------------------------------------------------------
-    # Optional shared first-fixation inputs (diagnostic/control only)
-    # ------------------------------------------------------------------
-    shared_initial_rgb_dir = (
-        None
-        if shared_initial_rgb_dir is None
-        else Path(shared_initial_rgb_dir).expanduser().resolve()
-    )
-    shared_initial_mask_dir = (
-        None
-        if shared_initial_mask_dir is None
-        else Path(shared_initial_mask_dir).expanduser().resolve()
-    )
-
-    if shared_initial_rgb_dir is not None and not shared_initial_rgb_dir.is_dir():
-        raise FileNotFoundError(
-            "shared_initial_rgb_dir does not exist or is not a directory: "
-            f"{shared_initial_rgb_dir}"
-        )
-
-    if shared_initial_mask_dir is not None and not shared_initial_mask_dir.is_dir():
-        raise FileNotFoundError(
-            "shared_initial_mask_dir does not exist or is not a directory: "
-            f"{shared_initial_mask_dir}"
-        )
-
-    if shared_initial_mask_dir is not None and shared_initial_rgb_dir is None:
-        raise ValueError(
-            "shared_initial_mask_dir is only meaningful together with "
-            "shared_initial_rgb_dir."
-        )
-
-    # ------------------------------------------------------------------
-    # Output folders
-    # ------------------------------------------------------------------
     output_dir = Path(output_dir)
-
     if clean_output and output_dir.exists():
         shutil.rmtree(output_dir)
 
@@ -856,6 +764,22 @@ def render_camera_motion_sequence(
         str(reference_mask_path),
         reference_mask.astype(np.uint8) * 255,
     )
+
+    if record_exploration:
+        bpy.context.view_layer.update()
+        reference_rotation = np.asarray(camera.matrix_world.to_quaternion().to_matrix())
+        projection = np.asarray(camera.calc_matrix_camera(bpy.context.evaluated_depsgraph_get(),x=resolution,y=resolution))
+        half = resolution/2
+        calibration = np.array([[half*projection[0,0],0,half*(1-projection[0,2])-.5],
+                                [0,half*projection[1,1],half*(1+projection[1,2])-.5],[0,0,1.]])
+        flip = np.diag([1.,-1.,-1.])
+        to_reference = calibration @ flip @ reference_rotation.T
+        from_retina = flip @ np.linalg.inv(calibration)
+        centre = np.array([resolution//2,resolution//2,1.])
+        exploration_events, exploration_H, exploration_path = [], [], []
+        exploration_maps = []
+        first_exploration_mask = None
+        previous_micro = (0.,0.)
 
     initial_fixation_xy, initial_selection_info = resolve_initial_fixation_xy(
         reference_mask,
@@ -987,15 +911,10 @@ def render_camera_motion_sequence(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
-    # Keep the original BU draw on an RNG stream that is independent of the
-    # additional K-1 top-down candidate draws. This guarantees that TD
-    # proposal generation cannot advance the future sequence of original BU
-    # samples merely because it draws extra candidates.
+    # One stochastic action draw per decision, using the simulation seed.
     attention_generator = torch.Generator(device=device)
     attention_generator.manual_seed(seed)
 
-    attention_candidate_generator = torch.Generator(device=device)
-    attention_candidate_generator.manual_seed(seed + 1)
 
     attention_params = {
         "size_krn": int(attention_size_krn),
@@ -1024,22 +943,10 @@ def render_camera_motion_sequence(
         attention_params,
     )
 
-    apcltt_scorer = None
-    if attention_mode == "top_down":
-        scorer_device = apcltt_device if apcltt_device is not None else device
-
-        if use_apcltt_ensemble:
-            apcltt_scorer = APCLTTEnsembleTopDownScorer.from_checkpoints(
-                checkpoint_paths=apcltt_checkpoint_list,
-                cy_checkpoint_paths=cy_checkpoint_list,
-                device=scorer_device,
-            )
-        else:
-            apcltt_scorer = APCLTTTopDownScorer.from_checkpoint(
-                apcltt_checkpoint,
-                cy_checkpoint_path=cy_checkpoint,
-                device=scorer_device,
-            )
+    novelty_scorer = None
+    if attention_alpha > 0:
+        novelty_scorer = APCLTTNoveltyScorer.from_checkpoints(
+            apcltt_checkpoints, device=apcltt_device if apcltt_device is not None else device)
 
     attention_window = torch.zeros(
         (1, resolution, resolution),
@@ -1053,39 +960,6 @@ def render_camera_motion_sequence(
     dt_s = 1.0 / float(fps)
     dt_us = int(round(dt_s * 1e6))
     fixation_us = int(round(float(fixation_time_s) * 1e6))
-
-    # Frame 0 initialises the DVS reference image. The first fixation then
-    # accumulates ``fixation_us`` over subsequent frames. Therefore the first
-    # attention decision occurs at this inclusive frame index.
-    shared_initial_last_frame = int(
-        np.ceil(float(fixation_us) / float(dt_us))
-    )
-
-    if shared_initial_rgb_dir is not None:
-        missing_shared_frames = [
-            shared_initial_rgb_dir / f"frame_{i:05d}.png"
-            for i in range(shared_initial_last_frame + 1)
-            if not (shared_initial_rgb_dir / f"frame_{i:05d}.png").is_file()
-        ]
-        if missing_shared_frames:
-            preview = "\n".join(str(path) for path in missing_shared_frames[:10])
-            raise FileNotFoundError(
-                "shared_initial_rgb_dir is missing first-fixation frame(s). "
-                f"Expected frame_00000.png through "
-                f"frame_{shared_initial_last_frame:05d}.png. "
-                f"First missing path(s):\n{preview}"
-            )
-
-    if shared_initial_mask_dir is not None:
-        first_mask_path = (
-            shared_initial_mask_dir
-            / f"mask_{shared_initial_last_frame:05d}.png"
-        )
-        if not first_mask_path.is_file():
-            raise FileNotFoundError(
-                "shared_initial_mask_dir does not contain the first-decision "
-                f"mask: {first_mask_path}"
-            )
 
     scene.frame_start = 0
     scene.frame_end = num_frames - 1
@@ -1133,7 +1007,7 @@ def render_camera_motion_sequence(
     )
     saccades_dxdy = []
     saccades_dang = []
-    top_down_decisions = []
+    attention_decisions = []
     metadata = [] if save_rgb_frames else None
 
     # ------------------------------------------------------------------
@@ -1143,6 +1017,19 @@ def render_camera_motion_sequence(
         # Updates drift, microsaccades and any active attention saccade.
         motion_info = motion.update_time(dt_s)
         timestamp_us = frame_index * dt_us
+        if record_exploration:
+            # Unparented camera: rotation_quaternion is the actual world orientation.
+            H_frame = to_reference @ np.asarray(camera.rotation_quaternion.to_matrix()) @ from_retina
+            ray = H_frame @ centre
+            x_ref,y_ref = ray[:2]/ray[2] if ray[2]>0 else (np.nan,np.nan)
+            micro = (motion_info["microsaccade_pan_deg"],motion_info["microsaccade_tilt_deg"])
+            phase = "initial" if frame_index==0 else ("fixation" if state=="STATE_FIXATE" else "saccade")
+            exploration_path.append(dict(frame=frame_index,time_ms=timestamp_us/1000.,phase=phase,
+                fixation=len(exploration_events)+1 if phase=="fixation" else (1 if phase=="initial" else None),
+                saccade=len(exploration_events) if phase=="saccade" else None,
+                end_of_fixation=False,x_ref_px=x_ref,y_ref_px=y_ref,
+                microsaccade_step=micro!=previous_micro,**motion_info))
+            previous_micro = micro
 
         # Original FOVEA-4K debug trajectory stores eye-controller angles.
         trajectory[frame_index] = [
@@ -1171,47 +1058,17 @@ def render_camera_motion_sequence(
             else dirs["tmp"] / "current.png"
         )
 
-        use_shared_initial_rgb = (
-            shared_initial_rgb_dir is not None
-            and frame_index <= shared_initial_last_frame
+        scene.render.filepath = str(render_path)
+        bpy.ops.render.render(write_still=True)
+
+        frame_bgr = cv2.imread(
+            str(render_path),
+            cv2.IMREAD_COLOR,
         )
-
-        if use_shared_initial_rgb:
-            shared_frame_path = (
-                shared_initial_rgb_dir
-                / f"frame_{frame_index:05d}.png"
+        if frame_bgr is None:
+            raise RuntimeError(
+                f"Could not read rendered frame: {render_path}"
             )
-
-            frame_bgr = cv2.imread(
-                str(shared_frame_path),
-                cv2.IMREAD_COLOR,
-            )
-            if frame_bgr is None:
-                raise RuntimeError(
-                    "Could not read shared initial RGB frame: "
-                    f"{shared_frame_path}"
-                )
-
-            # Preserve the diagnostic TD output layout while keeping the
-            # exact same PNG bytes as the source BU first fixation.
-            if save_rgb_frames:
-                if shared_frame_path.resolve() != frame_path.resolve():
-                    shutil.copy2(
-                        shared_frame_path,
-                        frame_path,
-                    )
-        else:
-            scene.render.filepath = str(render_path)
-            bpy.ops.render.render(write_still=True)
-
-            frame_bgr = cv2.imread(
-                str(render_path),
-                cv2.IMREAD_COLOR,
-            )
-            if frame_bgr is None:
-                raise RuntimeError(
-                    f"Could not read rendered frame: {render_path}"
-                )
 
         if show_windows:
             cv2.imshow("RGB render", frame_bgr)
@@ -1303,170 +1160,111 @@ def render_camera_motion_sequence(
                         dirs["masks"]
                         / f"mask_{frame_index:05d}.png"
                     )
-                    use_shared_first_mask = (
-                        shared_initial_mask_dir is not None
-                        and frame_index == shared_initial_last_frame
-                    )
+                    object_mask = blender_scene.render_object_mask_current_view(scene, mask_path)
+                    cv2.imwrite(str(mask_path), object_mask.astype(np.uint8)*255)
 
-                    if use_shared_first_mask:
-                        shared_mask_path = (
-                            shared_initial_mask_dir
-                            / f"mask_{frame_index:05d}.png"
+                    final_exploration_fixation = False
+                    if record_exploration:
+                        observation = blender_scene.eventbuffer_to_image(event_foveated,resolution,resolution)
+                        exploration_events.append(observation)
+                        exploration_H.append(H_frame.copy())
+                        exploration_path[-1]["end_of_fixation"] = True
+                        if len(exploration_events)==1:
+                            first_exploration_mask = np.asarray(object_mask,dtype=bool).copy()
+                        final_exploration_fixation = len(exploration_events)==int(attention_n_fixations)
+
+                    if novelty_scorer is not None:
+                        novelty_scorer.observe(blender_scene.eventbuffer_to_image(event_foveated,resolution,resolution))
+
+                    if not final_exploration_fixation:
+                        with torch.no_grad():
+                            saliency_map, salmax_coords, probability_map, _, _, maps = run_attention(
+                                attention_window, net_attention, device, (resolution,resolution),
+                                int(attention_num_pyr), float(attention_beta), object_mask=object_mask,
+                                generator=attention_generator, alpha=float(attention_alpha),
+                                novelty_scorer=novelty_scorer, novelty_batch_size=novelty_batch_size,
+                                return_maps=True)
+                        row, col = salmax_coords
+                        p = maps["probability"][maps["mask"]].astype(np.float64)
+                        p = p[p>0]
+                        n_valid = int(maps["mask"].sum())
+                        attention_decision = dict(
+                            fixation=len(exploration_events) if record_exploration else len(saccades_dxdy)+1,
+                            beta=float(attention_beta), alpha=float(attention_alpha),
+                            policy_entropy_norm=float(-np.sum(p*np.log(p))/np.log(n_valid)) if n_valid>1 else 0.,
+                            selected_amplitude_px=float(np.hypot(col-resolution//2, resolution//2-row)),
+                            selected_saliency=float(maps["saliency"][row,col]),
+                            selected_novelty=None if maps["novelty"] is None else float(maps["novelty"][row,col]),
+                            selected_probability=float(maps["probability"][row,col]),
+                            saliency_range=float(np.ptp(maps["saliency"][maps["mask"]])),
+                            novelty_range=None if maps["novelty"] is None else float(np.ptp(maps["novelty"][maps["mask"]])))
+                        if record_exploration:
+                            exploration_maps.append(maps)
+
+                        attention_x = int(salmax_coords[1])
+                        attention_y = int(salmax_coords[0])
+                        # Exact action convention used by the original
+                        # saccades_dxdy.dat and by the AP-CLTT dataloader.
+                        cx = resolution // 2
+                        cy = resolution // 2
+                        fx = float(attention_x)
+                        fy = float(attention_y)
+                        action_dx = fx - float(cx)
+                        action_dy = float(cy) - fy
+                        saccades_dxdy.append(
+                            [
+                                timestamp_us,
+                                fx,
+                                fy,
+                                action_dx,
+                                action_dy,
+                            ]
                         )
-                        shared_mask_u8 = cv2.imread(
-                            str(shared_mask_path),
-                            cv2.IMREAD_GRAYSCALE,
-                        )
-                        if shared_mask_u8 is None:
-                            raise RuntimeError(
-                                "Could not read shared initial object mask: "
-                                f"{shared_mask_path}"
+
+                        if attention_decision is not None:
+                            serialisable_decision = {
+                                "time_us": int(timestamp_us),
+                                "selected_target_xy_px": [attention_x, attention_y],
+                            }
+                            for key, value in attention_decision.items():
+                                if isinstance(value, np.ndarray):
+                                    serialisable_decision[key] = value.tolist()
+                                elif isinstance(value, np.generic):
+                                    serialisable_decision[key] = value.item()
+                                else:
+                                    serialisable_decision[key] = value
+                            attention_decisions.append(serialisable_decision)
+
+                        if save_attention or show_windows:
+                            raw_u8 = (
+                                attention_window.detach()
+                                .cpu()
+                                .numpy()
+                                .squeeze(0)
                             )
-                        object_mask = (shared_mask_u8 > 0).astype(np.uint8)
-                        if shared_mask_path.resolve() != mask_path.resolve():
-                            shutil.copy2(
-                                shared_mask_path,
-                                mask_path,
-                            )
-                    else:
-                        object_mask = (
-                            blender_scene.render_object_mask_current_view(
-                                scene,
-                                mask_path,
-                            )
-                        )
-                        cv2.imwrite(
-                            str(mask_path),
-                            object_mask.astype(np.uint8) * 255,
-                        )
+                            raw_u8 = np.clip(
+                                raw_u8,
+                                0,
+                                255,
+                            ).astype(np.uint8)
 
-                    if attention_mode == "top_down":
-                        current_event_observation = (
-                            blender_scene.eventbuffer_to_image(
-                                event_foveated,
-                                resolution,
-                                resolution,
-                            )
-                        )
-                        (
-                            saliency_map,
-                            salmax_coords,
-                            probability_map,
-                            _,
-                            _,
-                            attention_decision,
-                        ) = run_hierarchical_attention(
-                            attention_window,
-                            net_attention,
-                            device,
-                            (resolution, resolution),
-                            int(attention_num_pyr),
-                            float(attention_beta),
-                            object_mask,
-                            current_event_observation,
-                            apcltt_scorer,
-                            num_candidates=int(attention_num_candidates),
-                            generator=attention_generator,
-                            candidate_generator=attention_candidate_generator,
-                        )
-                    else:
-                        (
-                            saliency_map,
-                            salmax_coords,
-                            probability_map,
-                            _,
-                            _,
-                        ) = run_attention(
-                            attention_window,
-                            net_attention,
-                            device,
-                            (resolution, resolution),
-                            int(attention_num_pyr),
-                            float(attention_beta),
-                            object_mask=object_mask,
-                            generator=attention_generator,
-                        )
-
-                    attention_x = int(salmax_coords[1])
-                    attention_y = int(salmax_coords[0])
-                    # Exact action convention used by the original
-                    # saccades_dxdy.dat and by the AP-CLTT dataloader.
-                    cx = resolution // 2
-                    cy = resolution // 2
-                    fx = float(attention_x)
-                    fy = float(attention_y)
-                    action_dx = fx - float(cx)
-                    action_dy = float(cy) - fy
-                    saccades_dxdy.append(
-                        [
-                            timestamp_us,
-                            fx,
-                            fy,
-                            action_dx,
-                            action_dy,
-                        ]
-                    )
-
-                    if attention_decision is not None:
-                        serialisable_decision = {
-                            "time_us": int(timestamp_us),
-                            "selected_target_xy_px": [attention_x, attention_y],
-                        }
-                        for key, value in attention_decision.items():
-                            if isinstance(value, np.ndarray):
-                                serialisable_decision[key] = value.tolist()
-                            elif isinstance(value, np.generic):
-                                serialisable_decision[key] = value.item()
-                            else:
-                                serialisable_decision[key] = value
-                        top_down_decisions.append(serialisable_decision)
-
-                    if save_attention or show_windows:
-                        raw_u8 = (
-                            attention_window.detach()
-                            .cpu()
-                            .numpy()
-                            .squeeze(0)
-                        )
-                        raw_u8 = np.clip(
-                            raw_u8,
-                            0,
-                            255,
-                        ).astype(np.uint8)
-
-                        if attention_decision is None:
                             panel = make_attention_debug_panel(
-                                raw_u8,
-                                saliency_map,
-                                probability_map,
-                                object_mask,
-                                attention_x,
-                                attention_y,
-                            )
-                        else:
-                            panel = make_hierarchical_attention_debug_panel(
-                                raw_u8,
-                                saliency_map,
-                                probability_map,
-                                object_mask,
-                                attention_x,
-                                attention_y,
-                                attention_decision,
-                            )
+                                raw_u8, saliency_map, probability_map, object_mask,
+                                attention_x, attention_y)
 
-                        if save_attention:
-                            attention_path = (
-                                dirs["attention"]
-                                / f"attention_{frame_index:05d}.png"
-                            )
-                            cv2.imwrite(
-                                str(attention_path),
-                                panel,
-                            )
+                            if save_attention:
+                                attention_path = (
+                                    dirs["attention"]
+                                    / f"attention_{frame_index:05d}.png"
+                                )
+                                cv2.imwrite(
+                                    str(attention_path),
+                                    panel,
+                                )
 
-                        if show_windows:
-                            cv2.imshow("Attention", panel)
-                            cv2.waitKey(1)
+                            if show_windows:
+                                cv2.imshow("Attention", panel)
+                                cv2.waitKey(1)
 
                     if simulate_foveation:
                         event_crop_dat = (
@@ -1623,36 +1421,39 @@ def render_camera_motion_sequence(
                             int(event_buffer_size)
                         )
 
-                    started = (
-                        motion.queue_attention_saccade_to_pixel(
-                            peak_x=attention_x,
-                            peak_y=attention_y,
-                            width=resolution,
-                            height=resolution,
-                            dt_s=dt_s,
-                            duration_s=float(
-                                saccade_time_s
-                            ),
-                        )
-                    )
-
-                    if not started:
-                        raise RuntimeError(
-                            "Could not start the "
-                            "attention-driven saccade."
+                    if final_exploration_fixation:
+                        state = "STATE_DONE"
+                    else:
+                        started = (
+                            motion.queue_attention_saccade_to_pixel(
+                                peak_x=attention_x,
+                                peak_y=attention_y,
+                                width=resolution,
+                                height=resolution,
+                                dt_s=dt_s,
+                                duration_s=float(
+                                    saccade_time_s
+                                ),
+                            )
                         )
 
-                    saccades_dang.append(
-                        [
-                            timestamp_us,
-                            float(motion._sac_target_pan),
-                            float(motion._sac_target_tilt),
-                        ]
-                    )
+                        if not started:
+                            raise RuntimeError(
+                                "Could not start the "
+                                "attention-driven saccade."
+                            )
 
-                    state = "STATE_SACCADE"
-                    attention_window.zero_()
-                    fixation_elapsed_us = 0
+                        saccades_dang.append(
+                            [
+                                timestamp_us,
+                                float(motion._sac_target_pan),
+                                float(motion._sac_target_tilt),
+                            ]
+                        )
+
+                        state = "STATE_SACCADE"
+                        attention_window.zero_()
+                        fixation_elapsed_us = 0
 
             elif state == "STATE_SACCADE":
                 # DVS state and the global event stream keep updating,
@@ -1692,35 +1493,7 @@ def render_camera_motion_sequence(
                     "initial_fixation_mode": initial_fixation_info["mode"],
                     "initial_reference_x_px": initial_x,
                     "initial_reference_y_px": initial_y,
-                    "top_down_current_entropy": (
-                        None if attention_decision is None
-                        else attention_decision.get("current_entropy")
-                    ),
-                    "top_down_selected_information_gain": (
-                        None if attention_decision is None
-                        else float(
-                            attention_decision["information_gain"][
-                                attention_decision["selected_index"]
-                            ]
-                        )
-                    ),
-                    "top_down_observed_foveations": (
-                        None if attention_decision is None
-                        else attention_decision.get("observed_foveations")
-                    ),
-                    "top_down_selected_seed_disagreement": (
-                        None
-                        if (
-                            attention_decision is None
-                            or "future_seed_disagreement"
-                            not in attention_decision
-                        )
-                        else float(
-                            attention_decision[
-                                "future_seed_disagreement"
-                            ][attention_decision["selected_index"]]
-                        )
-                    ),
+                    "selected_novelty": None if attention_decision is None else attention_decision.get("selected_novelty"),
                     **motion_info,
                 }
             )
@@ -1789,11 +1562,34 @@ def render_camera_motion_sequence(
         comments="",
     )
 
-    top_down_path = output_dir / "top_down_decisions.jsonl"
-    if top_down_decisions:
-        with top_down_path.open("w", encoding="utf-8") as file:
-            for decision in top_down_decisions:
+    attention_decisions_path = output_dir / "attention_decisions.jsonl"
+    if attention_decisions:
+        with attention_decisions_path.open("w", encoding="utf-8") as file:
+            for decision in attention_decisions:
                 file.write(json.dumps(decision) + "\n")
+
+    exploration_path_file = None
+    exploration_run_file = None
+    if record_exploration:
+        if (len(exploration_events)!=int(attention_n_fixations) or
+            len(saccades_dxdy)!=int(attention_n_fixations)-1 or
+            len(attention_decisions)!=int(attention_n_fixations)-1 or state!="STATE_DONE"):
+            raise RuntimeError("Incorrect number of completed fixations or executed saccades")
+        exploration_path_file = output_dir / "sensorimotor_path.csv"
+        with exploration_path_file.open("w",newline="",encoding="utf-8") as file:
+            writer=csv.DictWriter(file,fieldnames=list(exploration_path[0]))
+            writer.writeheader(); writer.writerows(exploration_path)
+        exploration_run_file = output_dir / "exploration_run.npz"
+        data=dict(canonical=reference_bgr[:,:,::-1].copy(), mask0=np.asarray(reference_mask,dtype=bool),
+            first_mask=first_exploration_mask, events=np.stack(exploration_events), H=np.stack(exploration_H),
+            choices=saccades_dxdy_array[:,[2,1]].astype(int), log=np.array(json.dumps(attention_decisions)))
+        for key in ("mask", "saliency", "priority", "probability_bu", "probability"):
+            data[key+"_maps"] = np.stack([m[key] for m in exploration_maps])
+        if novelty_scorer is not None:
+            data["observed_y"] = novelty_scorer.observed_latents()
+            data["novelty_maps"] = np.stack([m["novelty"] for m in exploration_maps])
+            data["novelty_by_seed_maps"] = np.stack([m["novelty_by_seed"] for m in exploration_maps])
+        np.savez_compressed(exploration_run_file,**data)
 
     events_path = None
     if save_events and global_events is not None:
@@ -1806,6 +1602,8 @@ def render_camera_motion_sequence(
 
     results = {
         "output_dir": str(output_dir),
+        "exploration_run_npz": str(exploration_run_file) if exploration_run_file is not None else None,
+        "sensorimotor_path_csv": str(exploration_path_file) if exploration_path_file is not None else None,
         "frames_dir": (
             str(dirs["frames"]) if save_rgb_frames else None
         ),
@@ -1825,8 +1623,8 @@ def render_camera_motion_sequence(
         "saccades_dang_dat": str(saccades_dang_path),
         # Compatibility alias for earlier HAV notebooks.
         "saccades_dat": str(saccades_dxdy_path),
-        "top_down_decisions_jsonl": (
-            str(top_down_path) if top_down_decisions else None
+        "attention_decisions_jsonl": (
+            str(attention_decisions_path) if attention_decisions else None
         ),
         "events_dat": (
             str(events_path) if events_path is not None else None
@@ -1842,21 +1640,6 @@ def render_camera_motion_sequence(
         ),
         "initial_fixated_view_png": (
             str(fixated_rgb_path) if save_initial_fixation else None
-        ),
-        "shared_initial_rgb_dir": (
-            str(shared_initial_rgb_dir)
-            if shared_initial_rgb_dir is not None
-            else None
-        ),
-        "shared_initial_mask_dir": (
-            str(shared_initial_mask_dir)
-            if shared_initial_mask_dir is not None
-            else None
-        ),
-        "shared_initial_last_frame": (
-            int(shared_initial_last_frame)
-            if shared_initial_rgb_dir is not None
-            else None
         ),
 
         # Main sequence GIFs

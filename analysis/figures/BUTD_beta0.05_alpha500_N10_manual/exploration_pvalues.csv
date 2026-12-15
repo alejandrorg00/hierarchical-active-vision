@@ -1,0 +1,5 @@
+object,metric,n_pairs,p_value,significance,mean_paired_difference,test
+airplane_010,area_explored_coeff,3,0.002758625945191861,**,0.1111111111111111,two-sided paired t-test (unadjusted)
+airplane_001,area_explored_coeff,3,0.019803941180393105,*,0.03535353535353535,two-sided paired t-test (unadjusted)
+airplane_010,fixation_entropy_norm,3,0.007053329240690239,**,0.3221137240081599,two-sided paired t-test (unadjusted)
+airplane_001,fixation_entropy_norm,3,0.010690278764034068,*,0.11017524322897083,two-sided paired t-test (unadjusted)
